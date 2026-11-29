@@ -36,11 +36,33 @@ for artifact in "${bins[@]}"; do
     fail=1
     continue
   fi
+  for legal in LICENSE NOTICE DISCLAIMER; do
+    if printf '%s\n' "$listing" | grep -qx "package/$legal"; then
+      echo "[casbin-node-extensions-review-npm] present: $artifact package/$legal"
+    else
+      echo "[casbin-node-extensions-review-npm] ERROR: $artifact has no package/$legal"
+      fail=1
+    fi
+  done
   pkg=$(tar -xOzf "$file" package/package.json)
-  pkg_name=$(printf '%s\n' "$pkg" | awk -F'"' '/"name"/ {print $4; exit}')
+  parsed=$(printf '%s' "$pkg" | python3 -c 'import json,sys
+p=json.load(sys.stdin)
+print(p.get("name") or "")
+print(p.get("version") or "")')
+  pkg_name=$(printf '%s\n' "$parsed" | sed -n '1p')
+  pkg_version=$(printf '%s\n' "$parsed" | sed -n '2p')
   echo "[casbin-node-extensions-review-npm] package name: ${pkg_name:-missing}"
-  if [[ -z "$pkg_name" ]]; then
-    echo "[casbin-node-extensions-review-npm] ERROR: $artifact package.json has no name"
+  echo "[casbin-node-extensions-review-npm] package version: ${pkg_version:-missing}"
+  if [[ -z "$pkg_name" || -z "$pkg_version" ]]; then
+    echo "[casbin-node-extensions-review-npm] ERROR: $artifact package.json has no name or version"
+    fail=1
+    continue
+  fi
+  stem=${pkg_name#@}
+  stem=${stem//\//-}
+  expect="${stem}-${pkg_version}-incubating.tgz"
+  if [[ "$artifact" != "$expect" ]]; then
+    echo "[casbin-node-extensions-review-npm] ERROR: $artifact is not $expect"
     fail=1
   fi
 done

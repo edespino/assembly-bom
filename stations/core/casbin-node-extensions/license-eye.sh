@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# The project's header checker is license-eye, configured by .licenserc.yaml
-# in the signed source archive. This is not the generic RAT scan.
+# The project's header checker is license-eye, configured by .licenserc.yaml.
+# The signed archive export-ignores that file. Use the archive copy when it
+# is present. Otherwise use the tag clone apache-compare-to-tag already
+# verified, and fail if that config is missing. Do not skip the check.
+# This is not the generic RAT scan.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
@@ -26,11 +29,21 @@ if [[ ${#trees[@]} -ne 1 ]]; then
 fi
 tree="${trees[0]}"
 cfg="$tree/.licenserc.yaml"
-if [[ ! -f "$cfg" ]]; then
-  echo "[casbin-node-extensions-license-eye] ARCHIVE_LICENSERC: absent"
-  echo "[casbin-node-extensions-license-eye] The signed archive has no .licenserc.yaml. The project header checker was not run."
-  echo "[casbin-node-extensions-license-eye] RESULT: SKIPPED"
-  exit 0
+if [[ -f "$cfg" ]]; then
+  echo "[casbin-node-extensions-license-eye] Config is the archive copy: $cfg"
+else
+  tag_clone="$out/git-tag"
+  cfg="$tag_clone/.licenserc.yaml"
+  if [[ ! -f "$cfg" ]]; then
+    echo "[casbin-node-extensions-license-eye] ERROR: no .licenserc.yaml in the archive or the tag clone ($tag_clone)"
+    exit 1
+  fi
+  clone_head=$(git -C "$tag_clone" rev-parse HEAD)
+  if [[ "$clone_head" != "${RELEASE_COMMIT:?Missing RELEASE_COMMIT}" ]]; then
+    echo "[casbin-node-extensions-license-eye] ERROR: tag clone is ${clone_head}, not RELEASE_COMMIT"
+    exit 1
+  fi
+  echo "[casbin-node-extensions-license-eye] The signed archive has no .licenserc.yaml. Config is the tag copy at $RELEASE_COMMIT."
 fi
 echo "[casbin-node-extensions-license-eye] Config: $cfg"
 log="$out/license-eye-header.log"
