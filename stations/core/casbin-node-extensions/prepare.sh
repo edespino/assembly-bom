@@ -39,6 +39,8 @@ else
   echo "[casbin-node-extensions-prepare] SHA-256 matched the published file and the pinned digest"
   mkdir -p "${HOME}/opt"
   tar -xJf "$work/$tarball" -C "${HOME}/opt"
+  rm -rf "$NODE_HOME"
+  mv "${HOME}/opt/node-v${NODE_VERSION}-linux-x64" "$NODE_HOME"
   rm -rf "$work"
   [[ -x "${NODE_BIN}/node" ]] || { echo "[casbin-node-extensions-prepare] ERROR: node binary missing"; exit 1; }
   echo "[casbin-node-extensions-prepare] Built after launch: Node ${NODE_VERSION}"
