@@ -357,6 +357,36 @@ products:
             - apache-review-license-compliance
             - build
 
+        # Apache Casbin Node Extensions 0.1.0. One source tar and the npm
+        # package tarballs staged with revision 00012. Do not use
+        # apache-extract-discovered or apache-validate-release-structure:
+        # the npm tarballs are not a second source tree and are not unexpected.
+        - name: casbin-node-extensions
+          env:
+            RELEASE_VERSION: "0.1.0"
+            RELEASE_CANDIDATE: "rc3"
+            RELEASE_URL: "https://releases.apache.org/download/path/casbin-node-extensions/0.1.0"
+            KEYS_URL: "https://downloads.apache.org/incubator/casbin/KEYS"
+            SOURCE_REPO: "https://github.com/apache/casbin-node-extensions.git"
+            SOURCE_TAG: "v0.1.0-incubating-rc3"
+            RELEASE_COMMIT: "f74e91b2ed64573c83d9f7f8cf04f8b4d7fe25ed"
+            SIGNING_KEY_ID: "CAA361841329A308"
+            JAVA_HOME: "/usr/lib/jvm/java-17-openjdk"
+          steps:
+            - prepare
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - verify-signatures
+            - review-release-set
+            - extract-source
+            - apache-compare-to-tag
+            - apache-validate-compliance
+            - license-eye
+            - apache-rat
+            - apache-review-license-compliance
+            - review-npm
+            - build
+
       # Build tool dependencies
       dependencies:
         - name: sbt
