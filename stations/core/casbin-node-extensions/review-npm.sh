@@ -45,26 +45,41 @@ for artifact in "${bins[@]}"; do
     fi
   done
   pkg=$(tar -xOzf "$file" package/package.json)
-  parsed=$(printf '%s' "$pkg" | python3 -c 'import json,sys
-p=json.load(sys.stdin)
-print(p.get("name") or "")
-print(p.get("version") or "")')
-  pkg_name=$(printf '%s\n' "$parsed" | sed -n '1p')
-  pkg_version=$(printf '%s\n' "$parsed" | sed -n '2p')
-  echo "[casbin-node-extensions-review-npm] package name: ${pkg_name:-missing}"
-  echo "[casbin-node-extensions-review-npm] package version: ${pkg_version:-missing}"
-  if [[ -z "$pkg_name" || -z "$pkg_version" ]]; then
-    echo "[casbin-node-extensions-review-npm] ERROR: $artifact package.json has no name or version"
+  set +e
+  identity=$(printf '%s' "$pkg" | python3 -c 'import json, re, sys
+artifact = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except json.JSONDecodeError as exc:
+    sys.stderr.write("package.json is not JSON: %s\n" % exc)
+    sys.exit(2)
+name = data.get("name")
+version = data.get("version")
+if not isinstance(name, str) or not isinstance(version, str):
+    sys.stderr.write("name and version must be strings\n")
+    sys.exit(2)
+if (not name) or (not version) or re.search(r"[\r\n]", name) or re.search(r"[\r\n]", version):
+    sys.stderr.write("name or version is empty or multiline\n")
+    sys.exit(3)
+stem = name[1:] if name.startswith("@") else name
+stem = stem.replace("/", "-")
+expect = "%s-%s-incubating.tgz" % (stem, version)
+if artifact != expect:
+    sys.stderr.write("%s is not %s\n" % (artifact, expect))
+    sys.exit(1)
+sys.stdout.write(name + "\n" + version + "\n")
+' "$artifact")
+  py_rc=$?
+  set -e
+  if [[ "$py_rc" -ne 0 ]]; then
+    echo "[casbin-node-extensions-review-npm] ERROR: $artifact package identity failed"
     fail=1
     continue
   fi
-  stem=${pkg_name#@}
-  stem=${stem//\//-}
-  expect="${stem}-${pkg_version}-incubating.tgz"
-  if [[ "$artifact" != "$expect" ]]; then
-    echo "[casbin-node-extensions-review-npm] ERROR: $artifact is not $expect"
-    fail=1
-  fi
+  pkg_name=$(printf '%s\n' "$identity" | sed -n '1p')
+  pkg_version=$(printf '%s\n' "$identity" | sed -n '2p')
+  echo "[casbin-node-extensions-review-npm] package name: $pkg_name"
+  echo "[casbin-node-extensions-review-npm] package version: $pkg_version"
 done
 
 if [[ "$fail" -ne 0 ]]; then

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The project's header checker is license-eye, configured by .licenserc.yaml.
-# The signed archive export-ignores that file. Use the archive copy when it
-# is present. Otherwise use the tag clone apache-compare-to-tag already
-# verified, and fail if that config is missing. Do not skip the check.
+# The signed archive export-ignores that file. Always use the tag clone
+# apache-compare-to-tag wrote, and always require that clone HEAD equals
+# RELEASE_COMMIT. Fail if the config is missing. Do not skip the check.
 # This is not the generic RAT scan.
 set -euo pipefail
 
@@ -28,24 +28,23 @@ if [[ ${#trees[@]} -ne 1 ]]; then
   exit 1
 fi
 tree="${trees[0]}"
-cfg="$tree/.licenserc.yaml"
-if [[ -f "$cfg" ]]; then
-  echo "[casbin-node-extensions-license-eye] Config is the archive copy: $cfg"
-else
-  tag_clone="$out/git-tag"
-  cfg="$tag_clone/.licenserc.yaml"
-  if [[ ! -f "$cfg" ]]; then
-    echo "[casbin-node-extensions-license-eye] ERROR: no .licenserc.yaml in the archive or the tag clone ($tag_clone)"
-    exit 1
-  fi
-  clone_head=$(git -C "$tag_clone" rev-parse HEAD)
-  if [[ "$clone_head" != "${RELEASE_COMMIT:?Missing RELEASE_COMMIT}" ]]; then
-    echo "[casbin-node-extensions-license-eye] ERROR: tag clone is ${clone_head}, not RELEASE_COMMIT"
-    exit 1
-  fi
-  echo "[casbin-node-extensions-license-eye] The signed archive has no .licenserc.yaml. Config is the tag copy at $RELEASE_COMMIT."
+tag_clone="$out/git-tag"
+cfg="$tag_clone/.licenserc.yaml"
+if [[ ! -f "$cfg" ]]; then
+  echo "[casbin-node-extensions-license-eye] ERROR: no .licenserc.yaml in the tag clone ($tag_clone)"
+  exit 1
 fi
-echo "[casbin-node-extensions-license-eye] Config: $cfg"
+clone_head=$(git -C "$tag_clone" rev-parse HEAD)
+if [[ "$clone_head" != "${RELEASE_COMMIT:?Missing RELEASE_COMMIT}" ]]; then
+  echo "[casbin-node-extensions-license-eye] ERROR: tag clone is ${clone_head}, not RELEASE_COMMIT"
+  exit 1
+fi
+if [[ -f "$tree/.licenserc.yaml" ]]; then
+  echo "[casbin-node-extensions-license-eye] Archive also has .licenserc.yaml. The check uses the tag copy."
+else
+  echo "[casbin-node-extensions-license-eye] The signed archive has no .licenserc.yaml. Config is the tag copy."
+fi
+echo "[casbin-node-extensions-license-eye] Config: $cfg at $clone_head"
 log="$out/license-eye-header.log"
 set +e
 (cd "$tree" && "$EYE_BIN" header check -c "$cfg" -v info) 2>&1 | tee "$log"
