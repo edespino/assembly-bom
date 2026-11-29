@@ -371,6 +371,7 @@ products:
             SOURCE_TAG: "v0.1.0-incubating-rc3"
             RELEASE_COMMIT: "f74e91b2ed64573c83d9f7f8cf04f8b4d7fe25ed"
             SIGNING_KEY_ID: "CAA361841329A308"
+            JAVA_HOME: "/usr/lib/jvm/java-17-openjdk"
           steps:
             - prepare
             - apache-require-source-identity
