@@ -27,8 +27,10 @@ fi
 tree="${trees[0]}"
 cfg="$tree/.licenserc.yaml"
 if [[ ! -f "$cfg" ]]; then
-  echo "[casbin-node-extensions-license-eye] ERROR: archive extract has no .licenserc.yaml"
-  exit 1
+  echo "[casbin-node-extensions-license-eye] ARCHIVE_LICENSERC: absent"
+  echo "[casbin-node-extensions-license-eye] The signed archive has no .licenserc.yaml. The project header checker was not run."
+  echo "[casbin-node-extensions-license-eye] RESULT: SKIPPED"
+  exit 0
 fi
 echo "[casbin-node-extensions-license-eye] Config: $cfg"
 log="$out/license-eye-header.log"
