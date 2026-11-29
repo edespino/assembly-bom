@@ -30,7 +30,8 @@ for artifact in "${bins[@]}"; do
     fail=1
     continue
   fi
-  if ! tar -tzf "$file" | grep -q '^package/package.json$'; then
+  listing=$(tar -tzf "$file")
+  if ! printf '%s\n' "$listing" | grep -qx 'package/package.json'; then
     echo "[casbin-node-extensions-review-npm] ERROR: $artifact has no package/package.json"
     fail=1
     continue
