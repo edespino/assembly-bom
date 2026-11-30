@@ -387,6 +387,34 @@ products:
             - review-npm
             - build
 
+        # Apache Otava 0.8.1-incubating-rc2. One source tar at the dist
+        # directory root. The pypi/ wheel and sdist are not a second source
+        # tree. Do not extract them before apache-compare-to-tag.
+        - name: otava
+          env:
+            RELEASE_VERSION: "0.8.1"
+            RELEASE_CANDIDATE: "rc2"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/otava/0.8.1-incubating-rc2"
+            KEYS_URL: "https://downloads.apache.org/incubator/otava/KEYS"
+            SOURCE_REPO: "https://github.com/apache/otava.git"
+            SOURCE_TAG: "0.8.1-incubating-rc2"
+            RELEASE_COMMIT: "51eb8af179e962faf6499309ec10527472b7cdbb"
+            SIGNING_KEY_ID: "C41BDFE6121E81E3"
+          steps:
+            - prepare
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - verify-signatures
+            - apache-extract-discovered
+            - apache-compare-to-tag
+            - apache-validate-release-structure
+            - apache-validate-compliance
+            - apache-rat
+            - apache-review-license-compliance
+            - verify-pypi
+            - build
+            - examples
+
       # Build tool dependencies
       dependencies:
         - name: sbt
