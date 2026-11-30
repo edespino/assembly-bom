@@ -61,7 +61,7 @@ MAVEN_HOME="${HOME}/opt/maven"
 if [[ ! -x "${MAVEN_HOME}/bin/mvn" ]]; then
   tarball="${HOME}/opt/maven.tgz"
   install_checked \
-    "https://downloads.apache.org/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz" \
+    "https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz" \
     "$tarball" sha512 \
     "bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978"
   mkdir -p "${HOME}/opt/maven-extract"
