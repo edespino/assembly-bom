@@ -24,7 +24,7 @@ tree=${trees[0]}
 sample="$tree/examples/csv/data/local_sample.csv"
 test -f "$sample"
 
-out="${HOME}/bom-parts/review-output/${NAME}"
+out="${PARTS_DIR}/review-output/${NAME}"
 mkdir -p "$out"
 cfg="$out/csv-example.yaml"
 cat > "$cfg" <<EOF
@@ -37,7 +37,7 @@ tests:
     metrics: [metric1, metric2]
     csv_options:
       delimiter: ","
-      quotechar: "'"
+      quote_char: "'"
 EOF
 
 fail=0

@@ -10,9 +10,10 @@ if [[ "$NAME" != "otava" ]]; then
 fi
 
 RELEASE_URL="${RELEASE_URL:?Missing RELEASE_URL}"
+PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
 SIGNING_KEY_ID="${SIGNING_KEY_ID:?Missing SIGNING_KEY_ID}"
 want=$(printf '%s' "$SIGNING_KEY_ID" | tr '[:lower:]' '[:upper:]')
-out="${HOME}/bom-parts/review-output/${NAME}/pypi"
+out="${PARTS_DIR}/review-output/${NAME}/pypi"
 mkdir -p "$out"
 
 files=(

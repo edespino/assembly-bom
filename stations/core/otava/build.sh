@@ -20,14 +20,23 @@ tree=${trees[0]}
 echo "[otava-build] Source tree: $tree"
 test -f "$tree/pyproject.toml"
 
-venv="${HOME}/bom-parts/review-output/${NAME}/venv-3.12"
+venv="${PARTS_DIR}/review-output/${NAME}/venv-3.12"
 rm -rf "$venv"
 uv venv --python 3.12 "$venv"
 uv pip install --python "$venv/bin/python" "$tree"
+RELEASE_VERSION="${RELEASE_VERSION:?Missing RELEASE_VERSION}"
 version=$("$venv/bin/python" -c 'import importlib.metadata as m; print(m.version("apache-otava"))')
 echo "[otava-build] Installed apache-otava ${version} from the extracted tree"
+if [[ "$version" != "$RELEASE_VERSION" ]]; then
+  echo "[otava-build] ERROR: installed version ${version} is not ${RELEASE_VERSION}"
+  exit 1
+fi
+if [[ "$version" == *incubating* ]]; then
+  echo "[otava-build] ERROR: installed version contains incubating: ${version}"
+  exit 1
+fi
+echo "[otava-build] Package version matches ${RELEASE_VERSION} and does not contain incubating"
 "$venv/bin/otava" --help >/dev/null
 echo "[otava-build] otava --help exited 0"
-echo "[otava-build] Package version does not contain incubating: ${version}"
 echo "[otava-build] RESULT: PASS"
 exit 0
