@@ -20,9 +20,10 @@ tree=${trees[0]}
 echo "[otava-build] Source tree: $tree"
 test -f "$tree/pyproject.toml"
 
-venv="${PARTS_DIR}/review-output/${NAME}/venv-3.12"
+# This tag's requires-python is >=3.8,<3.11. 3.12 is not a supported install.
+venv="${PARTS_DIR}/review-output/${NAME}/venv-3.10"
 rm -rf "$venv"
-uv venv --python 3.12 "$venv"
+uv venv --python 3.10 "$venv"
 uv pip install --python "$venv/bin/python" "$tree"
 RELEASE_VERSION="${RELEASE_VERSION:?Missing RELEASE_VERSION}"
 version=$("$venv/bin/python" -c 'import importlib.metadata as m; print(m.version("apache-otava"))')

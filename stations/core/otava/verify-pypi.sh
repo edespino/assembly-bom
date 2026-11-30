@@ -16,9 +16,10 @@ want=$(printf '%s' "$SIGNING_KEY_ID" | tr '[:lower:]' '[:upper:]')
 out="${PARTS_DIR}/review-output/${NAME}/pypi"
 mkdir -p "$out"
 
+RELEASE_VERSION="${RELEASE_VERSION:?Missing RELEASE_VERSION}"
 files=(
-  apache_otava-0.8.1-py3-none-any.whl
-  apache_otava-0.8.1.tar.gz
+  "apache_otava-${RELEASE_VERSION}-py3-none-any.whl"
+  "apache_otava-${RELEASE_VERSION}.tar.gz"
 )
 
 digest_of() {

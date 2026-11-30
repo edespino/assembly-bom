@@ -92,7 +92,7 @@ fi
 
 export PATH="${UV_HOME}:${PATH}"
 echo "[otava-prepare] uv: $(command -v uv) $(uv --version)"
-uv python install 3.10 3.11 3.12 3.13 3.14
+uv python install 3.8 3.9 3.10
 uv python list
 
 if [[ -n "$default_java" ]]; then
