@@ -58,7 +58,8 @@ for py in 3.8 3.9 3.10; do
   fi
   log="$out/analyze-${py}.log"
   set +e
-  OTAVA_CONFIG="$cfg" "$venv/bin/otava" --config-file "$cfg" analyze local.sample >"$log" 2>&1
+  # This tag has no --config-file flag. load_config reads OTAVA_CONFIG.
+  OTAVA_CONFIG="$cfg" "$venv/bin/otava" analyze local.sample >"$log" 2>&1
   rc=$?
   set -e
   echo "[otava-examples] Python ${py} analyze exit ${rc}"
