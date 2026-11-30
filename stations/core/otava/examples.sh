@@ -12,6 +12,9 @@ fi
 
 PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
 export PATH="${HOME}/opt/uv:${PATH}"
+# assemble.sh exports BRANCH from a missing yaml key as the string null.
+# Otava reads that as --branch. The CSV example has no branch column.
+unset BRANCH
 mapfile -t trees < <(find "$PARTS_DIR/$NAME" -mindepth 1 -maxdepth 1 -type d ! -name '.*')
 if [[ ${#trees[@]} -ne 1 ]]; then
   echo "[otava-examples] ERROR: expected one extracted tree, found ${#trees[@]}"
