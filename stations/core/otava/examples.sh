@@ -47,6 +47,13 @@ change_point_present() {
   grep -Eq -- '-12\.9%|-13\.0%' "$1"
 }
 
+# tabulate of an empty series. A nonempty series widens the time column, so this
+# header is not the documented data table. A blank log does not contain it.
+empty_table_present() {
+  grep -Fqx 'time    commit    metric1    metric2' "$1" &&
+    grep -Fqx '------  --------  ---------  ---------' "$1"
+}
+
 # requires-python is >=3.8,<3.11. The CI matrix is 3.8, 3.9, and 3.10.
 for py in 3.8 3.9 3.10; do
   venv="$out/venv-${py}"
@@ -71,7 +78,7 @@ for py in 3.8 3.9 3.10; do
   rc=$?
   set -e
   echo "[otava-examples] Python ${py} documented analyze exit ${rc}"
-  if [[ "$rc" -ne 0 ]] || change_point_present "$log"; then
+  if [[ "$rc" -ne 0 ]] || ! empty_table_present "$log" || change_point_present "$log"; then
     echo "[otava-examples] ERROR: Python ${py} documented command did not print an empty table"
     tail -n 20 "$log" || true
     fail=1
@@ -130,7 +137,7 @@ else
     if grep -q 'LegacyKeyValueFormat' "$out/docker-analyze.log"; then
       echo "[otava-examples] Docker warned LegacyKeyValueFormat. The extracted Dockerfile uses ENV key value."
     fi
-    if [[ "$run_rc" -ne 0 ]] || change_point_present "$out/docker-analyze.log"; then
+    if [[ "$run_rc" -ne 0 ]] || ! empty_table_present "$out/docker-analyze.log" || change_point_present "$out/docker-analyze.log"; then
       echo "[otava-examples] ERROR: documented example did not print an empty table"
       tail -n 40 "$out/docker-analyze.log" || true
       fail=1
