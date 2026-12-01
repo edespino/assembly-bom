@@ -41,6 +41,12 @@ tests:
 EOF
 
 fail=0
+
+# Host installs print -13.0%. One image run printed -12.9%. The sample mean is -12.94%.
+change_point_present() {
+  grep -Eq -- '-12\.9%|-13\.0%' "$1"
+}
+
 # requires-python is >=3.8,<3.11. The CI matrix is 3.8, 3.9, and 3.10.
 for py in 3.8 3.9 3.10; do
   venv="$out/venv-${py}"
@@ -59,16 +65,31 @@ for py in 3.8 3.9 3.10; do
   log="$out/analyze-${py}.log"
   set +e
   # This tag has no --config-file flag. load_config reads OTAVA_CONFIG.
+  # The documented command has no --since. The sample dates are January 2025,
+  # outside the default 365-day window, so that run prints an empty table.
   OTAVA_CONFIG="$cfg" "$venv/bin/otava" analyze local.sample >"$log" 2>&1
   rc=$?
   set -e
-  echo "[otava-examples] Python ${py} analyze exit ${rc}"
-  if [[ "$rc" -ne 0 ]] || ! grep -q -- '-12.9%' "$log"; then
-    echo "[otava-examples] ERROR: Python ${py} did not print the documented change point"
+  echo "[otava-examples] Python ${py} documented analyze exit ${rc}"
+  if [[ "$rc" -ne 0 ]] || change_point_present "$log"; then
+    echo "[otava-examples] ERROR: Python ${py} documented command did not print an empty table"
     tail -n 20 "$log" || true
     fail=1
   else
-    echo "[otava-examples] Python ${py} printed the documented -12.9% change point"
+    echo "[otava-examples] Python ${py} documented command exited 0 with an empty table"
+  fi
+  since_log="$out/analyze-${py}-since.log"
+  set +e
+  OTAVA_CONFIG="$cfg" "$venv/bin/otava" analyze --since 2025-01-01 local.sample >"$since_log" 2>&1
+  since_rc=$?
+  set -e
+  echo "[otava-examples] Python ${py} --since analyze exit ${since_rc}"
+  if [[ "$since_rc" -ne 0 ]] || ! change_point_present "$since_log"; then
+    echo "[otava-examples] ERROR: Python ${py} --since run did not print the change point"
+    tail -n 20 "$since_log" || true
+    fail=1
+  else
+    echo "[otava-examples] Python ${py} --since run printed the change point"
   fi
 done
 
@@ -109,12 +130,25 @@ else
     if grep -q 'LegacyKeyValueFormat' "$out/docker-analyze.log"; then
       echo "[otava-examples] Docker warned LegacyKeyValueFormat. The extracted Dockerfile uses ENV key value."
     fi
-    if [[ "$run_rc" -ne 0 ]] || ! grep -q -- '-12.9%' "$out/docker-analyze.log"; then
-      echo "[otava-examples] ERROR: documented example did not print the documented change point"
+    if [[ "$run_rc" -ne 0 ]] || change_point_present "$out/docker-analyze.log"; then
+      echo "[otava-examples] ERROR: documented example did not print an empty table"
       tail -n 40 "$out/docker-analyze.log" || true
       fail=1
     else
-      echo "[otava-examples] Documented example printed the documented -12.9% change point"
+      echo "[otava-examples] Documented example exited 0 with an empty table"
+    fi
+    echo "[otava-examples] Separate image run: analyze --since 2025-01-01 local.sample"
+    set +e
+    (cd "$tree" && "${compose_cmd[@]}" -f examples/csv/docker-compose.yaml run --rm otava analyze --since 2025-01-01 local.sample) >"$out/docker-analyze-since.log" 2>&1
+    since_rc=$?
+    set -e
+    echo "[otava-examples] image --since exit ${since_rc}"
+    if [[ "$since_rc" -ne 0 ]] || ! change_point_present "$out/docker-analyze-since.log"; then
+      echo "[otava-examples] ERROR: image --since run did not print the change point"
+      tail -n 40 "$out/docker-analyze-since.log" || true
+      fail=1
+    else
+      echo "[otava-examples] Image --since run printed the change point"
     fi
   fi
 fi
