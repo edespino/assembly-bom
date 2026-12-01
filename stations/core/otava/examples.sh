@@ -50,8 +50,8 @@ change_point_present() {
 # tabulate of an empty series. A nonempty series widens the time column, so this
 # header is not the documented data table. A blank log does not contain it.
 empty_table_present() {
-  grep -Fqx 'time    commit    metric1    metric2' "$1" &&
-    grep -Fqx '------  --------  ---------  ---------' "$1"
+  grep -Fqx -- 'time    commit    metric1    metric2' "$1" &&
+    grep -Fqx -- '------  --------  ---------  ---------' "$1"
 }
 
 # requires-python is >=3.8,<3.11. The CI matrix is 3.8, 3.9, and 3.10.
