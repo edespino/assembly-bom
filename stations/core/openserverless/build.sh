@@ -14,6 +14,10 @@ fi
 PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
 COMPONENT_DIR="$PARTS_DIR/$NAME"
 export PATH="${HOME}/opt/task/bin:/opt/go/bin:/usr/local/bin:${PATH}"
+export GIT_AUTHOR_NAME=review
+export GIT_AUTHOR_EMAIL=review@localhost
+export GIT_COMMITTER_NAME=review
+export GIT_COMMITTER_EMAIL=review@localhost
 
 mapfile -t trees < <(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print)
 if [[ ${#trees[@]} -ne 1 ]]; then
