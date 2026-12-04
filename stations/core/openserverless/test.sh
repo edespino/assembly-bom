@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Documented test from README.md at the vote tag: task test.
+# Taskfile.yml runs testing/tests/all.sh with TEST_TYPE kind.
+set -euo pipefail
+
+NAME="${NAME:?Missing NAME environment variable}"
+if [[ "$NAME" != "openserverless" ]]; then
+  echo "[openserverless-test] ERROR: this step is openserverless-only (NAME=${NAME})" >&2
+  exit 1
+fi
+
+PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
+COMPONENT_DIR="$PARTS_DIR/$NAME"
+export PATH="${HOME}/opt/kind:${HOME}/opt/task/bin:/opt/go/bin:/usr/local/bin:${PATH}"
+
+mapfile -t trees < <(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print)
+if [[ ${#trees[@]} -ne 1 ]]; then
+  echo "[openserverless-test] ERROR: expected one extracted tree, found ${#trees[@]}"
+  exit 1
+fi
+tree="${trees[0]}"
+if ! grep -q 'task test' "$tree/README.md"; then
+  echo "[openserverless-test] ERROR: README.md does not document task test"
+  exit 1
+fi
+command -v task >/dev/null 2>&1 || { echo "[openserverless-test] ERROR: task not on PATH"; exit 1; }
+command -v kind >/dev/null 2>&1 || { echo "[openserverless-test] ERROR: kind not on PATH"; exit 1; }
+sudo systemctl is-active docker
+
+log="$PARTS_DIR/review-output/$NAME/task-test.log"
+mkdir -p "$(dirname "$log")"
+echo "[openserverless-test] kind: $(kind version)"
+echo "[openserverless-test] tree: $tree"
+set +e
+(cd "$tree" && task test) 2>&1 | tee "$log"
+test_rc=${PIPESTATUS[0]}
+set -e
+echo "[openserverless-test] TASK_TEST_EXIT: $test_rc"
+if [[ "$test_rc" -ne 0 ]]; then
+  echo "[openserverless-test] RESULT: FAIL"
+  exit 1
+fi
+echo "[openserverless-test] RESULT: PASS"
+exit 0
