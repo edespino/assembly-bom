@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Java 17 and Maven 3.9 launch RAT 0.18. They are not the image defaults.
-# Install them under $HOME after launch. Do not change the image default java.
-# The build runs in an ubuntu:24.04 container, the platform the project's
-# verify-archive job uses. This step checks that Docker answers for this user.
+# Prerequisites named by the archive's README.md (line 33) and CONTRIBUTING.md
+# (line 30) at commit 05a8f90: Rust stable, Node.js 24+ (CI uses 26), npm,
+# just, cargo-nextest, cargo-deny, Python 3, and X11 development libraries on
+# Linux. Rust, Node and the cargo tools go under $HOME. Python 3 and the X11
+# development packages come from dnf when missing. Java 17 and Maven 3.9 launch
+# RAT 0.18. Do not change the image default java.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
@@ -45,6 +47,7 @@ install_checked() {
   mv "$work" "$dest"
 }
 
+# RAT launcher: Temurin 17 and Maven 3.9.11.
 JAVA_HOME_PIN="${HOME}/opt/java-17"
 if [[ ! -x "${JAVA_HOME_PIN}/bin/java" ]]; then
   tarball="${HOME}/opt/temurin17.tar.gz"
@@ -62,7 +65,6 @@ if [[ ! -x "${JAVA_HOME_PIN}/bin/java" ]]; then
 else
   echo "[maka-prepare] Temurin 17 already present: ${JAVA_HOME_PIN}"
 fi
-"${JAVA_HOME_PIN}/bin/java" -version 2>&1 | sed 's/^/[maka-prepare] /'
 
 MAVEN_HOME="${HOME}/opt/maven"
 if [[ ! -x "${MAVEN_HOME}/bin/mvn" ]]; then
@@ -82,30 +84,84 @@ else
   echo "[maka-prepare] Maven already present: ${MAVEN_HOME}"
 fi
 
-# Docker: the image ships it. Use it directly if this user can, else
-# through passwordless sudo. Start the service only if it is installed and
-# stopped; record that as a change after launch.
-if ! command -v docker >/dev/null 2>&1; then
-  echo "[maka-prepare] ERROR: docker is not on this image"
-  exit 1
-fi
-echo "[maka-prepare] docker: $(command -v docker) ($(rpm -qf "$(command -v docker)" 2>/dev/null || echo 'no rpm owner'))"
-if docker info >/dev/null 2>&1; then
-  echo "[maka-prepare] DOCKER_ACCESS: direct"
-elif sudo -n docker info >/dev/null 2>&1; then
-  echo "[maka-prepare] DOCKER_ACCESS: sudo"
+# Python 3 and the X11 development libraries, from dnf only when missing.
+# The X11 names are the Rocky packages for the X11 set the project's
+# computer-use dependency list names (scripts/ci/setup.mjs).
+dnf_pkgs=(python3 pkgconf-pkg-config libX11-devel libXi-devel libXtst-devel
+  libXext-devel libXrandr-devel libXfixes-devel libxkbcommon-devel wayland-devel)
+missing=()
+for p in "${dnf_pkgs[@]}"; do
+  rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
+done
+if [[ ${#missing[@]} -gt 0 ]]; then
+  echo "[maka-prepare] dnf install: ${missing[*]}"
+  sudo -n dnf install -y "${missing[@]}"
+  for p in "${missing[@]}"; do
+    echo "[maka-prepare] Installed after launch: $(rpm -q "$p")"
+  done
 else
-  if ! sudo -n systemctl is-active --quiet docker; then
-    sudo -n systemctl start docker
-    echo "[maka-prepare] Started after launch: docker service"
-  fi
-  if sudo -n docker info >/dev/null 2>&1; then
-    echo "[maka-prepare] DOCKER_ACCESS: sudo"
-  else
-    echo "[maka-prepare] ERROR: docker does not answer for this user or through sudo"
+  echo "[maka-prepare] dnf packages already present: ${dnf_pkgs[*]}"
+fi
+echo "[maka-prepare] python3: $(python3 --version 2>&1)"
+
+# Node 26 (README: Node.js 24+, CI uses 26).
+NODE_VERSION="26.14.0"
+NODE_SHA256="9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1"
+NODE_HOME="${HOME}/opt/node-v${NODE_VERSION}"
+if [[ ! -x "${NODE_HOME}/bin/node" ]]; then
+  tarball="node-v${NODE_VERSION}-linux-x64.tar.xz"
+  work=$(mktemp -d)
+  curl -fsSL -o "$work/$tarball" "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}"
+  curl -fsSL -o "$work/SHASUMS256.txt" "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"
+  published=$(awk -v n="$tarball" '$2==n {print $1}' "$work/SHASUMS256.txt")
+  actual=$(sha256sum "$work/$tarball" | awk '{print $1}')
+  if [[ -z "$published" || "$actual" != "$published" || "$actual" != "$NODE_SHA256" ]]; then
+    echo "[maka-prepare] ERROR: Node SHA-256 mismatch"
     exit 1
   fi
+  echo "[maka-prepare] Node SHA-256 matched the published file and the pinned digest"
+  mkdir -p "${HOME}/opt"
+  tar -xJf "$work/$tarball" -C "${HOME}/opt"
+  rm -rf "$NODE_HOME"
+  mv "${HOME}/opt/node-v${NODE_VERSION}-linux-x64" "$NODE_HOME"
+  rm -rf "$work"
+  echo "[maka-prepare] Installed after launch: Node ${NODE_VERSION} at ${NODE_HOME}"
 fi
+export PATH="${NODE_HOME}/bin:${PATH}"
+echo "[maka-prepare] node: $(node --version) npm: $(npm --version)"
+
+# Rust stable through rustup.
+if [[ ! -x "${HOME}/.cargo/bin/rustup" ]]; then
+  work=$(mktemp -d)
+  curl -fsSL -o "$work/rustup-init" https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
+  curl -fsSL -o "$work/rustup-init.sha256" https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init.sha256
+  want=$(awk '{print $1}' "$work/rustup-init.sha256")
+  got=$(sha256sum "$work/rustup-init" | awk '{print $1}')
+  if [[ -z "$want" || "$want" != "$got" ]]; then
+    echo "[maka-prepare] ERROR: rustup-init SHA-256 does not match the published file"
+    exit 1
+  fi
+  echo "[maka-prepare] rustup-init SHA-256 matched the published file"
+  chmod +x "$work/rustup-init"
+  "$work/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable
+  rm -rf "$work"
+  echo "[maka-prepare] Installed after launch: rustup and Rust stable under ${HOME}/.cargo"
+fi
+export PATH="${HOME}/.cargo/bin:${PATH}"
+rustup update stable --no-self-update
+echo "[maka-prepare] rustc: $(rustc --version)"
+echo "[maka-prepare] cargo: $(cargo --version)"
+
+# just, cargo-nextest, cargo-deny from crates.io.
+for tool in just cargo-nextest cargo-deny; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    cargo install --locked "$tool"
+    echo "[maka-prepare] Installed after launch: $tool"
+  fi
+done
+echo "[maka-prepare] just: $(just --version)"
+echo "[maka-prepare] cargo-nextest: $(cargo nextest --version 2>&1 | head -1)"
+echo "[maka-prepare] cargo-deny: $(cargo deny --version 2>&1 | head -1)"
 
 if [[ -n "$default_java" ]]; then
   now=$(command -v java || true)

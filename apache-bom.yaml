@@ -420,7 +420,8 @@ products:
         # page it links names github.com/apache/maka. The call names no
         # signing key: verify-signatures requires a primary key in KEYS.
         # No .licenserc.yaml, licenserc.toml or pom.xml: RAT with a generated
-        # pom. build runs the project's verify-archive commands in ubuntu:24.04.
+        # pom. build and test follow the archive's README.md and CONTRIBUTING.md
+        # on this host: just setup, just build --release, just check.
         - name: maka
           env:
             RELEASE_VERSION: "0.3.0"
@@ -442,6 +443,7 @@ products:
             - apache-rat
             - apache-review-license-compliance
             - build
+            - test
 
       # Build tool dependencies
       dependencies:
