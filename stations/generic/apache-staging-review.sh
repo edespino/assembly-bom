@@ -7,7 +7,8 @@
 # orphan. Every artifact needs an .asc, verified against KEYS in a fresh
 # keyring with the policy of apache-key-policy, applied per signature: the
 # signing key RSA of at least 2048 bits, no MD5 or SHA-1 digest.
-# maven-metadata.xml and archetype-catalog.xml, which the repository writes
+# maven-metadata.xml, maven-metadata-<id>.xml and archetype-catalog.xml,
+# which the repository writes
 # itself, need no .asc; one that has an .asc is verified.
 #
 # Checksum types: https://infra.apache.org/release-distribution.html#sigs-and-sums
@@ -120,7 +121,7 @@ def verify_sig(path, asc):
 
 BAD = (b"BADSIG", b"ERRSIG", b"EXPKEYSIG", b"REVKEYSIG", b"EXPSIG")
 SUMS = (".md5", ".sha1", ".sha256", ".sha512")
-META = re.compile(r"^(maven-metadata\.xml|archetype-catalog\.xml)$")
+META = re.compile(r"^(maven-metadata(-[A-Za-z0-9_.]+)?\.xml|archetype-catalog\.xml)$")
 
 def kind(u):
     n = u.rsplit("/", 1)[-1]

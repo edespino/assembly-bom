@@ -37,32 +37,45 @@ deps = {
 zeta = os.path.join(work, "cache/coursier/v1/https/repo.example.org/releases/com/ex/zeta/1.0/zeta-1.0.jar")
 os.makedirs(os.path.dirname(zeta), exist_ok=True)
 open(zeta, "wb").write(zbytes(["com/ex/zeta/Z.class"]))
+open(zeta[:-4] + ".pom", "w").write("<project><parent><groupId>com.parent</groupId></parent><groupId>com.ex</groupId><artifactId>zeta</artifactId></project>")
+# The same, with no pom.properties and no cached .pom: the group stays unknown.
+omega = os.path.join(work, "cache/coursier/v1/https/repo.example.org/releases/com/ex/omega/1.0/omega-1.0.jar")
+os.makedirs(os.path.dirname(omega), exist_ok=True)
+open(omega, "wb").write(zbytes(["com/ex/omega/O.class"]))
 with open(os.path.join(work, "cp.txt"), "w") as f:
     for rel, cl in deps.items():
         path = os.path.join(repo, rel); os.makedirs(os.path.dirname(path), exist_ok=True)
         open(path, "wb").write(zbytes(cl)); f.write(path + "\n")
     f.write(zeta + "\n")
+    f.write(omega + "\n")
+with open(os.path.join(work, "cp-mixed.txt"), "w") as f:
+    f.write(os.path.join(repo, "com/ex/alpha/1.0/alpha-1.0.jar") + "\n")
+    f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
+with open(os.path.join(work, "cp-own.txt"), "w") as f:
+    f.write(os.path.join(repo, "org/apache/p/p-core/1.0/p-core-1.0.jar") + "\n")
 with open(os.path.join(work, "cp-missing.txt"), "w") as f:
     f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
-asm = zbytes(["com/ex/zeta/Z.class", "com/ex/alpha/A.class", "com/ex/beta/B.class", "com/ex/delta/D.class", "com/ex/eps/E.class", "org/apache/p/Core.class"])
-def bintar(case, files, top="p-1.0/"):
+asm = zbytes(["com/ex/omega/O.class", "com/ex/zeta/Z.class", "com/ex/alpha/A.class", "com/ex/beta/B.class", "com/ex/delta/D.class", "com/ex/eps/E.class", "org/apache/p/Core.class"])
+def bintar(case, files, top="p-1.0/", dup=None):
     d = os.path.join(work, case, "parts", "p-artifacts"); os.makedirs(d, exist_ok=True)
     os.makedirs(os.path.join(work, case, "parts", "p", "p-1.0-src"), exist_ok=True)
     with tarfile.open(os.path.join(d, "p-1.0-bin.tar.gz"), "w:gz") as t:
-        for n, data in files.items():
+        for n, data in list(files.items()) + ([(dup, files[dup])] if dup else []):
             ti = tarfile.TarInfo(top + n); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
 # gamma ships as its own jar file whose classes differ from the dependency's
 # probe: only the file name match finds it.
 gamma_other = zbytes(["shaded/G2.class"])
 bintar("bad", {
-  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:gamma:2.9\ncom.ex:onlyhere:1.0\nother.group:eps:1.0\ndelta 1.20 (MIT)\n",
+  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:alpha:0.9\ncom.ex:gamma:2.9\ncom.ex:onlyhere:1.0\ncom.ex:one:7\nother.group:eps:1.0\ndelta 1.20 (MIT)\ndelta 1.2-RC1\nomega 1.0\n",
   "NOTICE": b"com.ex:alpha:1.1\n",
   "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other, "lib/stray-1.0.jar": zbytes(["x/Y.class"]),
   "extra/stray-1.0.jar": zbytes(["x/Z.class"])})
 bintar("clean", {
-  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:gamma:3.0\ncom.ex:delta:1.2\ncom.ex:eps:1.0\ncom.ex:zeta:1.0\n",
+  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:gamma:3.0\ncom.ex:delta:1.2\ncom.ex:eps:1.0\ncom.ex:zeta:1.0\nomega 1.0\n",
   "NOTICE": b"com.ex:alpha:1.0\n",
   "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other}, top="")
+bintar("dup", {"LICENSE": b"com.ex:alpha:1.0\n", "lib/p-assembly-1.0.jar": asm}, dup="lib/p-assembly-1.0.jar")
+bintar("own", {"LICENSE": b"Apache License\n", "lib/p-core-1.0.jar": zbytes(["org/apache/p/Core.class"])})
 bintar("corrupt", {"LICENSE": b"com.ex:alpha:1.0\n", "lib/p-assembly-1.0.jar": asm, "lib/broken.jar": b"not a zip"})
 PY
 
@@ -73,18 +86,35 @@ run bad || { cat "$work/log-bad"; fail "bad should exit 0"; }
 for want in 'BUNDLED_NOT_IN_LICENSE com.ex:beta:2.0' 'LICENSE_VERSION_DIFFERS com.ex:gamma:3.0 (LICENSE: 2.9)' \
             'LICENSE_VERSION_DIFFERS com.ex:delta:1.2' 'BUNDLED_NOT_IN_LICENSE com.ex:eps:1.0' \
             'LICENSE_ONLY com.ex:onlyhere:1.0' 'LICENSE_ONLY other.group:eps:1.0' \
-            'LICENSE_NOTICE_DIFFER com.ex:alpha NOTICE=1.1 LICENSE=1.0' \
+            'LICENSE_NOTICE_DIFFER com.ex:alpha NOTICE=1.1 LICENSE=0.9,1.0' \
             'SHIPPED_JAR_NOT_ON_CLASSPATH p-1.0/lib/stray-1.0.jar' 'SHIPPED_JAR_NOT_ON_CLASSPATH p-1.0/extra/stray-1.0.jar' \
-            'BUNDLED_DEPENDENCIES: 6' 'RESULT: FINDINGS'; do
+            'LICENSE_ONLY com.ex:alpha:0.9' 'LICENSE_ONLY com.ex:one:7' 'UNRESOLVED_GROUP ?:omega:1.0' \
+            'BUNDLED_DEPENDENCIES: 7' 'RESULT: FINDINGS'; do
   has bad "$want"
 done
 grep -q 'unused\|p-core\|p-assembly' "$work/log-bad" && { cat "$work/log-bad"; fail "unused, own group or own jar flagged"; }
 
 run clean || { cat "$work/log-clean"; fail "clean should exit 0"; }
-has clean 'LICENSE_FILES: LICENSE'; has clean 'BUNDLED_DEPENDENCIES: 6'; has clean 'RESULT: PASS'
+has clean 'LICENSE_FILES: LICENSE'; has clean 'BUNDLED_DEPENDENCIES: 7'; has clean 'LICENSE_MATCH_BY_COORDINATE: 6'
+# The one finding left on the clean archive is the unknown group of omega.
+has clean 'UNRESOLVED_GROUP ?:omega:1.0'; has clean 'FINDINGS: 1'
 
 if run corrupt; then cat "$work/log-corrupt"; fail "unreadable shipped jar should exit 1"; fi
 has corrupt 'UNREADABLE_SHIPPED_JAR: p-1.0/lib/broken.jar'; has corrupt 'RESULT: INCOMPLETE'
+
+grep -q 'LICENSE_ONLY com.ex:zeta' "$work/log-clean" && fail "zeta group from the cached pom not used"
+
+# 1.2 must not match "1.2-RC1": with "1.20" also wrong, delta stays a mismatch.
+grep -q 'LICENSE_VERSION_DIFFERS com.ex:delta:1.2 (LICENSE: delta 1.20 (MIT))' "$work/log-bad" || { cat "$work/log-bad"; fail "delta 1.2-RC1 accepted"; }
+
+if run dup; then cat "$work/log-dup"; fail "duplicate member should exit 1"; fi
+has dup 'DUPLICATE_MEMBER: p-1.0/lib/p-assembly-1.0.jar'
+
+run own "$work/cp-own.txt" || { cat "$work/log-own"; fail "first-party-only classpath should be a valid audit"; }
+has own 'CLASSPATH_DEPENDENCIES: 0'; has own 'RESULT: PASS'
+
+if run bad "$work/cp-mixed.txt"; then cat "$work/log-bad"; fail "mixed classpath with a missing jar should exit 1"; fi
+has bad 'MISSING_CLASSPATH_JAR:'; has bad 'RESULT: INCOMPLETE'
 
 if run bad "$work/cp-missing.txt"; then cat "$work/log-bad"; fail "classpath of missing files should exit 1"; fi
 has bad 'CLASSPATH_MISSING_FILES: 1'; has bad 'RESULT: INCOMPLETE'

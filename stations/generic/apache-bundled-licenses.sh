@@ -16,6 +16,7 @@
 #   BUNDLED_NOT_IN_LICENSE g:a:v     bundled, artifact id not in LICENSE
 #   LICENSE_VERSION_DIFFERS g:a:v    named in LICENSE, not with this version
 #   LICENSE_ONLY g:a:v               a g:a:v in LICENSE that no shipped jar bundles
+#   UNRESOLVED_GROUP ?:a:v           group not in the path, pom.properties or the cached .pom
 #   LICENSE_NOTICE_DIFFER g:a        same coordinate, different version in NOTICE
 #   SHIPPED_JAR_NOT_ON_CLASSPATH j   a shipped jar no dependency accounts for
 # Each line is a lead to read, not a verdict: a LICENSE may name a library
@@ -24,9 +25,10 @@
 # other entries by artifact id and version as whole tokens
 # (LICENSE_MATCH_BY_TEXT counts those, the weaker match).
 # Exit 0 after a full audit (RESULT: FINDINGS or PASS). Exit 1 when the
-# audit could not run or is incomplete: no binary archive, no usable
-# classpath jar, an unreadable jar, no LICENSE at the archive root or top
-# directory.
+# audit could not run or is incomplete: no binary archive, a classpath jar
+# missing or unreadable, an unreadable shipped jar, a duplicate member path,
+# no LICENSE at the archive root or top directory. A complete classpath with
+# no third-party jar is a valid audit.
 #
 # Env: NAME, PARTS_DIR. BUNDLED_SOURCE_DIR (default the one tree under
 # $PARTS_DIR/$NAME), BUNDLED_ARTIFACT_DIRS (newline separated, default
@@ -71,11 +73,11 @@ IFS=' ' read -r -a pats <<< "${BUNDLED_BIN_PATTERNS:-*-bin.tar.gz *-bin.tgz *-bi
 bins=()
 for d in "${adirs[@]}"; do
   for p in "${pats[@]}"; do
-    if ! find "$d" -type f -name "$p" -print0 > "$OUT/bin-list"; then
+    if ! find "$d" -type f -name "$p" -print0 > "$OUT/bin-list" || ! sort -z "$OUT/bin-list" > "$OUT/bin-list.sorted"; then
       log "ERROR: cannot walk $d"
       exit 1
     fi
-    while IFS= read -r -d '' f; do bins+=("$f"); done < <(sort -z "$OUT/bin-list")
+    while IFS= read -r -d '' f; do bins+=("$f"); done < "$OUT/bin-list.sorted"
   done
 done
 if [[ ${#bins[@]} -eq 0 ]]; then
@@ -107,7 +109,15 @@ else
     "$mvn_cmd" -B -ntp -DskipTests package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath \
       -Dmdep.includeScope=runtime -Dmdep.outputFile=target/bundled-classpath.txt > "$OUT/mvn.log" 2>&1 \
       || { log "ERROR: Maven classpath failed (see $OUT/mvn.log)"; exit 1; }
-    find . -path '*/target/bundled-classpath.txt' -exec cat {} + | tr ':' '\n' | grep '\.jar$' | sort -u > "$cp_file" || true
+    if ! find . -path '*/target/bundled-classpath.txt' > "$OUT/mvn-cp-files"; then
+      log "ERROR: cannot collect Maven classpath files"; exit 1
+    fi
+    : > "$OUT/mvn-cp-raw"
+    while IFS= read -r f; do
+      cat "$f" >> "$OUT/mvn-cp-raw" || { log "ERROR: cannot read $f"; exit 1; }
+      echo >> "$OUT/mvn-cp-raw"
+    done < "$OUT/mvn-cp-files"
+    tr ':' '\n' < "$OUT/mvn-cp-raw" | grep '\.jar$' | sort -u > "$cp_file" || true
   else
     log "ERROR: no build.sbt or pom.xml in $src; set BUNDLED_CLASSPATH_FILE"
     exit 1
@@ -158,13 +168,26 @@ def probe(path, a):
                 break
     return names[:3], group
 
-deps, missing, unreadable = [], 0, []
+def pom_group(jar):
+    """groupId from the .pom the repository cache keeps beside the jar."""
+    pom = jar[:-4] + ".pom"
+    if not os.path.isfile(pom):
+        return None
+    text = re.sub(r"<!--.*?-->", "", open(pom, encoding="utf-8", errors="replace").read(), flags=re.S)
+    own = re.sub(r"<(parent|dependencies|dependencyManagement|build|profiles|plugins)>.*?</\1>", "", text, flags=re.S)
+    m = re.search(r"<groupId>\s*([^<\s]+)\s*</groupId>", own) or \
+        re.search(r"<parent>.*?<groupId>\s*([^<\s]+)\s*</groupId>", text, flags=re.S)
+    return m.group(1) if m else None
+
+deps, missing, unreadable, entries_total = [], 0, [], 0
 for line in open(cp_file):
     p = line.strip()
     if not p or "/target/" in p:
         continue
+    entries_total += 1
     if not os.path.isfile(p):
         missing += 1
+        print(f"{P} MISSING_CLASSPATH_JAR: {p}")
         continue
     g, a, v = coords(p)
     if any(g == o or g.startswith(o + ".") for o in own):
@@ -176,13 +199,15 @@ for line in open(cp_file):
         continue
     if g == "?" and pg:
         g = pg
+    if g == "?":
+        g = pom_group(p) or "?"
     deps.append((g, a, v, os.path.basename(p), pr))
 print(f"{P} CLASSPATH_DEPENDENCIES: {len(deps)}")
 print(f"{P} CLASSPATH_MISSING_FILES: {missing}")
 for p in unreadable:
     print(f"{P} UNREADABLE_CLASSPATH_JAR: {p}")
-if not deps or unreadable:
-    print(f"{P} ERROR: no usable classpath dependencies" if not deps else f"{P} ERROR: unreadable classpath jars")
+if entries_total == 0 or missing or unreadable:
+    print(f"{P} ERROR: " + ("no classpath jars" if entries_total == 0 else "classpath jars missing or unreadable"))
     print(f"{P} RESULT: INCOMPLETE")
     sys.exit(1)
 
@@ -195,22 +220,27 @@ def members(path):
         with zipfile.ZipFile(path) as z:
             for info in z.infolist():
                 n = info.filename
-                if not info.is_dir() and (n.endswith(".jar") or LEGAL.match(n)):
-                    out.append((n, z.read(n)))
+                mode = (info.external_attr >> 16) & 0o170000
+                if info.is_dir() or mode not in (0, 0o100000):
+                    continue
+                if n.endswith(".jar") or LEGAL.match(n):
+                    with z.open(info) as f:
+                        out.append((n, f.read()))
     else:
         with tarfile.open(path) as t:
             for m in t:
-                if m.isfile() and (m.name.endswith(".jar") or LEGAL.match(m.name.lstrip("./"))):
-                    out.append((m.name.lstrip("./"), t.extractfile(m).read()))
+                n = m.name[2:] if m.name.startswith("./") else m.name
+                if m.isfile() and (n.endswith(".jar") or LEGAL.match(n)):
+                    out.append((n, t.extractfile(m).read()))
     return out
 
 def vtok(v):
-    return re.compile(r"(?<![0-9A-Za-z.])" + re.escape(v) + r"(?![0-9A-Za-z]|\.[0-9A-Za-z])")
+    return re.compile(r"(?<![0-9A-Za-z.+_-])" + re.escape(v) + r"(?![0-9A-Za-z]|[.+_-][0-9A-Za-z])")
 
 def atok(a):
     return re.compile(r"(?<![0-9A-Za-z_.-])" + re.escape(a) + r"(?![0-9A-Za-z_-])")
 
-GAV = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+):(\d[A-Za-z0-9_.+-]*[A-Za-z0-9])")
+GAV = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+):(\d(?:[A-Za-z0-9_.+-]*[A-Za-z0-9])?)")
 
 def gavs(text):
     d = {}
@@ -236,6 +266,10 @@ for b in bins:
     lic = "\n".join(d.decode("utf-8", "replace") for _, d in lic_m)
     notice = "\n".join(d.decode("utf-8", "replace") for _, d in not_m)
     print(f"{P} LICENSE_FILES: {' '.join(n for n, _ in lic_m)}")
+    names = [n for n, _ in mem]
+    for n in sorted({n for n in names if names.count(n) > 1}):
+        print(f"{P} DUPLICATE_MEMBER: {n}")
+        incomplete = True
     jars = {n: d for n, d in mem if n.endswith(".jar")}
     entries = {}
     for jn, d in jars.items():
@@ -262,9 +296,7 @@ for b in bins:
     lines, by_coord, by_text = [], 0, 0
     for g, a, v in found:
         if g == "?":
-            known = [k for k in lic_gav if k[1] == a]
-            if len(known) == 1:
-                g = known[0][0]
+            lines.append(f"UNRESOLVED_GROUP ?:{a}:{v}")
         if (g, a) in lic_gav:
             by_coord += 1
             if v not in lic_gav[(g, a)]:
@@ -280,11 +312,10 @@ for b in bins:
             lines.append(f"LICENSE_VERSION_DIFFERS {g}:{a}:{v} (LICENSE: {hits[0].strip()[:120]})")
     print(f"{P} LICENSE_MATCH_BY_COORDINATE: {by_coord}")
     print(f"{P} LICENSE_MATCH_BY_TEXT: {by_text}")
-    bundled_ga = {(g, a) for g, a, _ in found}
-    bundled_ga |= {k for k in lic_gav if ("?", k[1]) in bundled_ga}
+    bundled_gav = set(found)
     for (g, a), vs in sorted(lic_gav.items()):
-        if (g, a) not in bundled_ga:
-            for v in sorted(vs):
+        for v in sorted(vs):
+            if (g, a, v) not in bundled_gav:
                 lines.append(f"LICENSE_ONLY {g}:{a}:{v}")
     for (g, a), vs in sorted(not_gav.items()):
         if (g, a) in lic_gav and vs != lic_gav[(g, a)]:

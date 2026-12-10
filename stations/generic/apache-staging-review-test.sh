@@ -42,6 +42,7 @@ add() {
 }
 J=org/apache/p/p-core/1.0/p-core-1.0.jar
 add good rsa sha512; echo "<archetype-catalog/>" > "$root/good/archetype-catalog.xml"
+echo "<metadata/>" > "$root/good/org/apache/p/p-core/maven-metadata-central.xml"
 add nexus rsa md5 sha1
 add mismatch rsa sha512; echo "jar other" | sha512sum | cut -d' ' -f1 > "$root/mismatch/$J.sha512"
 add ascsum rsa sha512; echo 0123456789abcdef0123456789abcdef > "$root/ascsum/$J.asc.md5"
@@ -51,10 +52,13 @@ add prefix rsa sha512; echo tool > "$root/prefix/org/apache/p/p-core/1.0/maven-m
 add badsig rsa sha512; echo x >> "$root/badsig/$J"; sum sha512 "$root/badsig/$J"
 add dsa2048 dsa2048 sha512
 add sha1sig rsa sha512; sign t-rsa "$root/sha1sig/$J" SHA1
-add md5sig rsa sha512; sign t-rsa "$root/md5sig/$J" MD5 || true
-# Weak subkey first, then last, in sorted walk order (jar before pom).
-add weakfirst mixed sha512; sign "$weak_sub!" "$root/weakfirst/$J"
-add weaklast mixed sha512; sign "$weak_sub!" "$root/weaklast/org/apache/p/p-core/1.0/p-core-1.0.pom"
+md5_fixture=1
+add md5sig rsa sha512; sign t-rsa "$root/md5sig/$J" MD5 || md5_fixture=0
+# One file signed by the primary (RSA 3072), one by its weak subkey, both
+# forced, in both orders of the sorted walk (jar before pom).
+P=org/apache/p/p-core/1.0/p-core-1.0.pom
+add weakfirst mixed sha512; sign "$weak_sub!" "$root/weakfirst/$J"; sign "$mixed!" "$root/weakfirst/$P"
+add weaklast mixed sha512; sign "$mixed!" "$root/weaklast/$J"; sign "$weak_sub!" "$root/weaklast/$P"
 mkdir -p "$root/empty/org"
 
 port=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
@@ -68,7 +72,7 @@ expect_fail() { if run "$@"; then cat "$work/log-$1"; fail "$1 should fail"; fi;
 has() { grep -q -- "$2" "$work/log-$1" || { cat "$work/log-$1"; fail "$1: missing $2"; }; }
 
 expect_pass good
-has good 'CHECKSUM_POLICY: PASS'; has good 'STAGING_ARTIFACTS: 2'; has good 'STAGING_METADATA_FILES: 2'
+has good 'CHECKSUM_POLICY: PASS'; has good 'STAGING_ARTIFACTS: 2'; has good 'STAGING_METADATA_FILES: 3'
 has good 'RSA 3072 bits key-policy PASS'
 expect_pass nexus
 has nexus 'CHECKSUM_POLICY: FINDING'; has nexus 'NO_SHA256_OR_SHA512: 2'; has nexus 'MD5_OR_SHA1_FILES: 4'
@@ -82,9 +86,21 @@ expect_fail badsig; has badsig 'SIG_FAIL: .*BADSIG'
 expect_fail dsa2048; has dsa2048 'KEY_POLICY_FAIL: .* DSA 2048 bits'
 expect_fail sha1sig; has sha1sig "DIGEST_POLICY_FAIL: $J digest SHA-1"
 grep -q 'KEY_POLICY_FAIL' "$work/log-sha1sig" && fail "sha1sig: key flagged"
-expect_fail md5sig; grep -q "$J" "$work/log-md5sig" || fail "md5sig: artifact not named"
-expect_fail weakfirst; has weakfirst "KEY_POLICY_FAIL: $J key ${weak_sub: -16} RSA 1024 bits"
-expect_fail weaklast; has weaklast "KEY_POLICY_FAIL: org/apache/p/p-core/1.0/p-core-1.0.pom key ${weak_sub: -16} RSA 1024 bits"
+if [[ "$md5_fixture" -eq 1 ]]; then
+  # GnuPG either reports the MD5 digest (the station's policy fails it) or
+  # refuses the signature itself (ERRSIG); both must fail this artifact.
+  expect_fail md5sig
+  grep -q "DIGEST_POLICY_FAIL: $J digest MD5\|SIG_FAIL: $J (ERRSIG)" "$work/log-md5sig" || { cat "$work/log-md5sig"; fail "md5sig: not failed on MD5"; }
+else
+  echo "apache-staging-review-test: MD5 signature fixture not supported by this GnuPG; case skipped"
+fi
+for c in weakfirst weaklast; do
+  expect_fail $c
+  has $c "STAGING_SIGNER: ${mixed: -16} (primary ${mixed: -16}) RSA 3072 bits key-policy PASS"
+  has $c "STAGING_SIGNER: ${weak_sub: -16} (primary ${mixed: -16}) RSA 1024 bits key-policy FAIL"
+done
+has weakfirst "KEY_POLICY_FAIL: $J key ${weak_sub: -16} RSA 1024 bits"
+has weaklast "KEY_POLICY_FAIL: $P key ${weak_sub: -16} RSA 1024 bits"
 expect_fail empty; has empty 'no artifacts'
 expect_pass unset ""; has unset 'STAGING: none'
 

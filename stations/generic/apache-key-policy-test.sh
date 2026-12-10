@@ -46,8 +46,13 @@ make_case ed ed25519 SHA512; expect_fail ed
 grep -q 'EdDSA.*key-policy FAIL' "$work/log-ed" || fail "ed line"
 make_case dsa2048 dsa2048 SHA256; expect_fail dsa2048
 grep -q 'DSA 2048 bits.*key-policy FAIL' "$work/log-dsa2048" || fail "dsa2048 line"
-make_case md5 rsa3072 MD5 || true; expect_fail md5
-grep -q 'SIG_FAIL: \|digest MD5 .*digest-policy FAIL' "$work/log-md5" || fail "md5 line"
+if make_case md5 rsa3072 MD5; then
+  # GnuPG either reports the MD5 digest (policy fail) or refuses it (ERRSIG).
+  expect_fail md5
+  grep -q 'digest MD5 .*digest-policy FAIL\|SIG_FAIL: .*(ERRSIG)' "$work/log-md5" || { cat "$work/log-md5"; fail "md5 line"; }
+else
+  echo "apache-key-policy-test: MD5 signature fixture not supported by this GnuPG; case skipped"
+fi
 make_case sha1 rsa3072 SHA1; expect_fail sha1
 grep -q 'digest SHA-1 key-policy PASS digest-policy FAIL' "$work/log-sha1" || fail "sha1 line"
 

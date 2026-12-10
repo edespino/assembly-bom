@@ -66,11 +66,11 @@ digest_name() {
 
 sigs=()
 for d in "${dirs[@]}"; do
-  if ! find "$d" -type f -name '*.asc' -print0 > "$work/list"; then
+  if ! find "$d" -type f -name '*.asc' -print0 > "$work/list" || ! sort -z "$work/list" > "$work/list.sorted"; then
     log "ERROR: cannot walk $d"
     exit 1
   fi
-  while IFS= read -r -d '' f; do sigs+=("$f"); done < <(sort -z "$work/list")
+  while IFS= read -r -d '' f; do sigs+=("$f"); done < "$work/list.sorted"
 done
 if [[ ${#sigs[@]} -eq 0 ]]; then
   log "ERROR: no .asc files under: $(IFS=" "; echo "${dirs[*]}")"
