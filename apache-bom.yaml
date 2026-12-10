@@ -415,6 +415,36 @@ products:
             - build
             - examples
 
+        # Apache Maka (Incubating) 0.3.0, ATR revision 00002. One source tar,
+        # no binary. The call names commit 05a8f90 and no tag; the ATR vote
+        # page it links names github.com/apache/maka. The call names no
+        # signing key: verify-signatures requires a primary key in KEYS.
+        # No .licenserc.yaml, licenserc.toml or pom.xml: RAT with a generated
+        # pom. build and test follow the archive's README.md and CONTRIBUTING.md
+        # on this host: just setup, just build --release, just check.
+        - name: maka
+          env:
+            RELEASE_VERSION: "0.3.0"
+            RELEASE_CANDIDATE: "rc1"
+            RELEASE_URL: "https://releases.apache.org/download/path/maka/0.3.0"
+            KEYS_URL: "https://downloads.apache.org/incubator/maka/KEYS"
+            SOURCE_REPO: "https://github.com/apache/maka.git"
+            SOURCE_TAG: "05a8f90f7b4ef5467d8dae87cc686f56edb04856"
+            RELEASE_COMMIT: "05a8f90f7b4ef5467d8dae87cc686f56edb04856"
+          steps:
+            - prepare
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - verify-signatures
+            - review-release-set
+            - extract-source
+            - apache-compare-to-tag
+            - apache-validate-compliance
+            - apache-rat
+            - apache-review-license-compliance
+            - build
+            - test
+
       # Build tool dependencies
       dependencies:
         - name: sbt
