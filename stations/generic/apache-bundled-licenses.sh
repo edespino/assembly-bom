@@ -30,8 +30,9 @@
 # (a directory at a selected file path included), a link or other special
 # member at a jar or legal path,
 # no LICENSE at the archive root or top directory. A complete classpath with
-# no third-party jar is a valid audit. Jars inside the extracted source tree
-# are the project's own build output; every other jar is resolved first.
+# no third-party jar is a valid audit. Coordinates come first (repository
+# path, pom.properties, cached .pom); a jar with none, in a target directory
+# of the extracted source tree, is the project's own build output.
 #
 # Env: NAME, PARTS_DIR. BUNDLED_SOURCE_DIR (default the one tree under
 # $PARTS_DIR/$NAME), BUNDLED_ARTIFACT_DIRS (newline separated, default
@@ -65,6 +66,10 @@ if [[ -z "$src" ]]; then
   fi
   src="${trees[0]}"
 fi
+if ! src=$(cd "$src" && pwd -P); then
+  log "ERROR: source directory not found"
+  exit 1
+fi
 
 adirs=()
 if [[ -n "${BUNDLED_ARTIFACT_DIRS:-}" ]]; then
@@ -92,13 +97,13 @@ if [[ -n "${BUNDLED_PATH:-}" ]]; then export PATH="${BUNDLED_PATH//\$HOME/$HOME}
 if [[ -n "${BUNDLED_JAVA_HOME:-}" ]]; then export JAVA_HOME="$BUNDLED_JAVA_HOME" PATH="$BUNDLED_JAVA_HOME/bin:$PATH"; fi
 
 cp_file="$OUT/classpath.txt"
-# jarlines <file>: the .jar paths in a colon-separated classpath dump, sorted
+# jarlines <file>: the absolute .jar paths in a colon-separated classpath dump, sorted
 # and unique, into $cp_file. grep exit 1 (no match) is an empty list; any
 # other failure stops the step.
 jarlines() {
   tr ':' '\n' < "$1" > "$OUT/cp-split" || { log "ERROR: cannot split $1"; exit 1; }
   local rc=0
-  grep -E '\.jar$' "$OUT/cp-split" > "$OUT/cp-jars" || rc=$?
+  grep -E '^/.*\.jar$' "$OUT/cp-split" > "$OUT/cp-jars" || rc=$?
   if [[ "$rc" -gt 1 ]]; then log "ERROR: grep failed on $1"; exit 1; fi
   sort -u "$OUT/cp-jars" > "$cp_file" || { log "ERROR: sort failed"; exit 1; }
 }
@@ -215,15 +220,6 @@ for line in open(cp_file):
         missing += 1
         print(f"{P} MISSING_CLASSPATH_JAR: {p}")
         continue
-    if os.path.realpath(p).startswith(src_root + os.sep):
-        # The project's own build output, inside the extracted source tree.
-        try:
-            zipfile.ZipFile(p).close()
-        except Exception:
-            unreadable.append(p)
-            continue
-        first_party += 1
-        continue
     g, a, v = coords(p)
     try:
         pr, pg = probe(p, a)
@@ -235,6 +231,12 @@ for line in open(cp_file):
     if g == "?":
         g = pom_group(p) or "?"
     if any(g == o or g.startswith(o + ".") for o in own):
+        first_party += 1
+        continue
+    # No coordinates from the path or metadata: a jar in a target directory
+    # of the extracted source tree is the project's own build output.
+    rp = os.path.realpath(p)
+    if g == "?" and rp.startswith(src_root + os.sep) and "/target/" in rp[len(src_root):]:
         first_party += 1
         continue
     deps.append((g, a, v, os.path.basename(p), pr))

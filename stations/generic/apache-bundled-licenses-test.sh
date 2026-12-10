@@ -71,6 +71,17 @@ tdep = os.path.join(repo, "com/target/tlib/1.0/tlib-1.0.jar")
 os.makedirs(os.path.dirname(tdep), exist_ok=True); open(tdep, "wb").write(zbytes(["com/target/T.class"]))
 with open(os.path.join(work, "cp-tdep.txt"), "w") as f:
     f.write(tdep + "\n")
+# A third-party jar in a Maven repository inside the source tree.
+intree = os.path.join(work, "own/parts/p/p-1.0-src/.m2/repository/com/ex/intree/1.0/intree-1.0.jar")
+os.makedirs(os.path.dirname(intree), exist_ok=True); open(intree, "wb").write(zbytes(["com/ex/intree/I.class"]))
+with open(os.path.join(work, "cp-intree.txt"), "w") as f:
+    f.write(intree + "\n")
+# sbt stub for the build branch: prints the build-output jar as the classpath.
+open(os.path.join(work, "own/parts/p/p-1.0-src/build.sbt"), "w").write("// stub\n")
+os.makedirs(os.path.join(work, "bin"), exist_ok=True)
+stub = os.path.join(work, "bin", "sbt")
+open(stub, "w").write("#!/usr/bin/env bash\necho \"[info] Fetching artifacts of p.jar\"\necho \"%s:/nonexistent/classes\"\n" % tgt)
+os.chmod(stub, 0o755)
 with open(os.path.join(work, "cp-missing.txt"), "w") as f:
     f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
 asm = zbytes(["com/ex/omega/O.class", "com/ex/zeta/Z.class", "com/ex/alpha/A.class", "com/ex/beta/B.class", "com/ex/delta/D.class", "com/ex/eps/E.class", "org/apache/p/Core.class"])
@@ -106,6 +117,8 @@ with zipfile.ZipFile(os.path.join(dz, "p-1.0-bin.zip"), "w") as z:
     z.writestr("p-1.0/lib/p-assembly-1.0.jar", asm)
 bintar("dup", {"LICENSE": b"com.ex:alpha:1.0\n", "lib/p-assembly-1.0.jar": asm}, dup="lib/p-assembly-1.0.jar")
 bintar("own", {"LICENSE": b"Apache License\n", "lib/p-core-1.0.jar": zbytes(["org/apache/p/Core.class"])})
+bintar("intree", {"LICENSE": b"Apache License\n", "lib/p-assembly-1.0.jar": zbytes(["com/ex/intree/I.class"])})
+os.makedirs(os.path.join(work, "intree/parts/p"), exist_ok=True)
 # A symlink at a jar path that a regular member also uses.
 d = os.path.join(work, "odd", "parts", "p-artifacts"); os.makedirs(d, exist_ok=True)
 os.makedirs(os.path.join(work, "odd", "parts", "p", "p-1.0-src"), exist_ok=True)
@@ -158,6 +171,17 @@ run own "$work/cp-target.txt" || { cat "$work/log-own"; fail "build-output-only 
 has own 'CLASSPATH_FIRST_PARTY: 1'; has own 'RESULT: PASS'
 run own "$work/cp-tdep.txt" || { cat "$work/log-own"; fail "tdep run"; }
 has own 'CLASSPATH_FIRST_PARTY: 0'; has own 'CLASSPATH_DEPENDENCIES: 1'
+
+# In-tree repository jar: resolved and audited, not first party.
+NAME=p PARTS_DIR="$work/intree/parts" BUNDLED_SOURCE_DIR="$work/own/parts/p/p-1.0-src" BUNDLED_CLASSPATH_FILE="$work/cp-intree.txt" \
+  bash "$station" > "$work/log-intree" 2>&1 || { cat "$work/log-intree"; fail "intree run"; }
+has intree 'CLASSPATH_FIRST_PARTY: 0'; has intree 'BUNDLED_NOT_IN_LICENSE com.ex:intree:1.0'
+
+# Relative BUNDLED_SOURCE_DIR through the sbt branch: the build-output jar
+# stays first party after the station changes into the tree.
+(cd "$work/own/parts" && NAME=p PARTS_DIR="$work/own/parts" BUNDLED_SOURCE_DIR=p/p-1.0-src BUNDLED_PATH="$work/bin" \
+  bash "$station") > "$work/log-rel" 2>&1 || { cat "$work/log-rel"; fail "relative source dir run"; }
+has rel 'CLASSPATH_SOURCE: sbt'; has rel 'CLASSPATH_FIRST_PARTY: 1'; has rel 'RESULT: PASS'
 
 if run odd; then cat "$work/log-odd"; fail "symlink at a jar path should exit 1"; fi
 has odd 'DUPLICATE_MEMBER: p-1.0/lib/p-assembly-1.0.jar'; has odd 'NONREGULAR_MEMBER: p-1.0/lib/p-assembly-1.0.jar'
