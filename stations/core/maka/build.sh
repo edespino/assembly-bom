@@ -41,7 +41,14 @@ fi
 
 rm -rf "$work"
 mkdir -p "$work"
-(cd "$ARTIFACT_PATH" && sha512sum -c "$(basename "$archive").sha512")
+# The same digest check as verify-signatures: the first field of .sha512.
+expected=$(awk 'NR==1 {print tolower($1)}' "${archive}.sha512")
+actual=$(sha512sum "$archive" | awk '{print $1}')
+if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+  echo "[maka-build] ERROR: SHA-512 mismatch for $(basename "$archive")"
+  exit 1
+fi
+echo "[maka-build] SHA512_OK: $(basename "$archive")"
 tar -xzf "$archive" -C "$work"
 mapfile -t trees < <(find "$work" -mindepth 1 -maxdepth 1 -type d -print)
 if [[ ${#trees[@]} -ne 1 ]]; then

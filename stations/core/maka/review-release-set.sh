@@ -13,10 +13,32 @@ fi
 PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
 ARTIFACT_PATH="$PARTS_DIR/${NAME}-artifacts"
 RELEASE_VERSION="${RELEASE_VERSION:?Missing RELEASE_VERSION}"
+RELEASE_CANDIDATE="${RELEASE_CANDIDATE:?Missing RELEASE_CANDIDATE}"
 expect_src="apache-maka-${RELEASE_VERSION}-incubating-src.tar.gz"
 
-mapfile -t src < <(sed '/^$/d' "$ARTIFACT_PATH/.discovered-src-artifacts")
-mapfile -t bin < <(sed '/^$/d' "$ARTIFACT_PATH/.discovered-bin-artifacts")
+# The ATR path ends in the version, so the candidate label is not in the
+# URL. Record it here, in the form the call uses.
+if [[ ! "$RELEASE_CANDIDATE" =~ ^rc[0-9]+$ ]]; then
+  echo "[maka-review-release-set] ERROR: RELEASE_CANDIDATE is not rcN: ${RELEASE_CANDIDATE}"
+  exit 1
+fi
+echo "[maka-review-release-set] Candidate: ${RELEASE_VERSION} ${RELEASE_CANDIDATE}"
+
+# A missing or unreadable manifest is a failure, not an empty list.
+read_manifest() {
+  local f="$ARTIFACT_PATH/$1"
+  if [[ ! -f "$f" || ! -r "$f" ]]; then
+    echo "[maka-review-release-set] ERROR: cannot read $1" >&2
+    return 1
+  fi
+  sed '/^$/d' "$f"
+}
+src=()
+bin=()
+src_list=$(read_manifest .discovered-src-artifacts) || exit 1
+bin_list=$(read_manifest .discovered-bin-artifacts) || exit 1
+[[ -n "$src_list" ]] && mapfile -t src <<< "$src_list"
+[[ -n "$bin_list" ]] && mapfile -t bin <<< "$bin_list"
 
 echo "[maka-review-release-set] Source artifacts: ${#src[@]}"
 for name in "${src[@]}"; do echo "[maka-review-release-set]   $name"; done

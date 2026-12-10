@@ -26,6 +26,16 @@ if ! listing=$(tar -tzf "$archive"); then
   echo "[maka-extract-source] ERROR: cannot list archive members"
   exit 1
 fi
+# Link members (symbolic or hard) could point outside the tree; this archive
+# has none, so any link fails the step before extraction.
+if ! verbose=$(tar -tvzf "$archive"); then
+  echo "[maka-extract-source] ERROR: cannot list archive members"
+  exit 1
+fi
+if printf '%s\n' "$verbose" | grep -q '^[lh]'; then
+  echo "[maka-extract-source] ERROR: archive contains link members"
+  exit 1
+fi
 prefix=""
 while IFS= read -r member; do
   [[ -z "$member" ]] && continue
@@ -60,7 +70,12 @@ rm -rf "$COMPONENT_DIR"
 mkdir -p "$COMPONENT_DIR"
 tar -xzf "$archive" -C "$COMPONENT_DIR"
 
-mapfile -t members < <(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -print)
+if ! top_list=$(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -print); then
+  echo "[maka-extract-source] ERROR: cannot list $COMPONENT_DIR"
+  exit 1
+fi
+members=()
+[[ -n "$top_list" ]] && mapfile -t members <<< "$top_list"
 if [[ ${#members[@]} -ne 1 ]]; then
   echo "[maka-extract-source] ERROR: expected one extracted entry, found ${#members[@]}"
   exit 1
@@ -68,6 +83,19 @@ fi
 tree="${members[0]}"
 if [[ -L "$tree" || ! -d "$tree" || "$(basename "$tree")" != "$prefix" ]]; then
   echo "[maka-extract-source] ERROR: extracted entry is not the archive prefix ${prefix}"
+  exit 1
+fi
+if [[ ! -r "$tree" || ! -x "$tree" ]]; then
+  echo "[maka-extract-source] ERROR: extracted tree is not readable and searchable"
+  exit 1
+fi
+# Every directory readable and searchable, every file readable, no symlink.
+if ! bad=$(cd "$tree" && find . \( -type l -o -type d \( ! -readable -o ! -executable \) -o -type f ! -readable \) -print -quit); then
+  echo "[maka-extract-source] ERROR: find could not walk the extracted tree"
+  exit 1
+fi
+if [[ -n "$bad" ]]; then
+  echo "[maka-extract-source] ERROR: unreadable entry or symlink in the extracted tree: ${bad#./}"
   exit 1
 fi
 echo "[maka-extract-source] Tree: $tree"

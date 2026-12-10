@@ -51,7 +51,22 @@ apache_require_source_identity() {
   echo "[source-identity] IDENTITY_TAG: $tag"
 
   if [[ "$tag" =~ ^[0-9a-fA-F]{40}$ ]]; then
-    resolved=$(git ls-remote "$repo" | awk -v want="$tag" 'BEGIN{IGNORECASE=1} $1==want {print $1; exit}')
+    resolved=$(git ls-remote "$repo" | awk -v want="$tag" 'BEGIN{IGNORECASE=1} tolower($1)==tolower(want) && !n++ {print $1}')
+    # A pinned commit stops being a ref tip once its branch moves on. Fetch
+    # that object by id and require the fetched commit to be the pin.
+    if [[ -z "$resolved" ]]; then
+      local probe fetched
+      probe=$(mktemp -d)
+      if git -C "$probe" init -q \
+        && git -C "$probe" fetch -q --depth 1 "$repo" "$tag" 2>/dev/null \
+        && fetched=$(git -C "$probe" rev-parse --verify -q 'FETCH_HEAD^{commit}'); then
+        if [[ "$(printf '%s' "$fetched" | tr 'A-F' 'a-f')" == "$(printf '%s' "$tag" | tr 'A-F' 'a-f')" ]]; then
+          resolved=$fetched
+          echo "[source-identity] Commit is not a ref tip; fetched by id"
+        fi
+      fi
+      rm -rf "$probe"
+    fi
   else
     resolved=$(git ls-remote --tags "$repo" "refs/tags/${tag}" | awk 'NR==1 {print $1}')
   fi

@@ -22,8 +22,10 @@ if [[ ${#trees[@]} -ne 1 || ! -x "${trees[0]}/target/release/maka" ]]; then
 fi
 tree="${trees[0]}"
 echo "[maka-test] Tree: $tree"
-echo "[maka-test] cargo-nextest: $(cargo nextest --version 2>&1 | head -1)"
-echo "[maka-test] cargo-deny: $(cargo deny --version 2>&1 | head -1)"
+nextest_v=$(cargo nextest --version 2>&1)
+deny_v=$(cargo deny --version 2>&1)
+echo "[maka-test] cargo-nextest: ${nextest_v%%$'\n'*}"
+echo "[maka-test] cargo-deny: ${deny_v%%$'\n'*}"
 
 cd "$tree"
 echo "[maka-test] Command: just check"

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Re-run gpg --verify with status output. The vote call names no signing key,
 # so require exactly one VALIDSIG whose primary fingerprint is one of the
-# fingerprints in KEYS_URL. Print the signer uid and the 16-character tail,
-# not the fingerprint.
+# fingerprints in KEYS_URL. Print the signer name (no address) and the
+# 16-character tail, not the fingerprint.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
@@ -18,6 +18,10 @@ KEYS_URL="${KEYS_URL:?Missing KEYS_URL}"
 echo "[maka-verify-signatures] Component: $NAME"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# A fresh keyring: an older copy of a key in the login keyring cannot answer
+# for revocation or expiry.
+export GNUPGHOME="$work/gnupg"
+mkdir -m 700 "$GNUPGHOME"
 curl -fsSL -o "$work/KEYS" "$KEYS_URL"
 if ! keys_colons=$(gpg --batch --with-colons --import-options show-only --import "$work/KEYS" 2>/dev/null); then
   echo "[maka-verify-signatures] ERROR: cannot read KEYS"
@@ -33,9 +37,24 @@ if [[ ${#key_fprs[@]} -eq 0 ]]; then
   exit 1
 fi
 echo "[maka-verify-signatures] KEYS primary keys: ${#key_fprs[@]}"
-gpg --batch --import "$work/KEYS" >/dev/null 2>&1 || true
+if ! gpg --batch --import "$work/KEYS" >/dev/null 2>&1; then
+  echo "[maka-verify-signatures] ERROR: KEYS import failed"
+  exit 1
+fi
 
-mapfile -t artifacts < <(cat "$ARTIFACT_PATH/.discovered-src-artifacts" "$ARTIFACT_PATH/.discovered-bin-artifacts" | sed '/^$/d')
+# Both manifests must be readable; the binary manifest may be empty.
+for m in .discovered-src-artifacts .discovered-bin-artifacts; do
+  if [[ ! -f "$ARTIFACT_PATH/$m" || ! -r "$ARTIFACT_PATH/$m" ]]; then
+    echo "[maka-verify-signatures] ERROR: cannot read $m"
+    exit 1
+  fi
+done
+if ! listed=$(sed '/^$/d' "$ARTIFACT_PATH/.discovered-src-artifacts" "$ARTIFACT_PATH/.discovered-bin-artifacts"); then
+  echo "[maka-verify-signatures] ERROR: cannot read the discovered artifact lists"
+  exit 1
+fi
+artifacts=()
+[[ -n "$listed" ]] && mapfile -t artifacts <<< "$listed"
 if [[ ${#artifacts[@]} -eq 0 ]]; then
   echo "[maka-verify-signatures] ERROR: no discovered artifacts"
   exit 1
@@ -60,7 +79,15 @@ for artifact in "${artifacts[@]}"; do
     continue
   fi
   echo "[maka-verify-signatures] SHA512_OK: $artifact"
-  status=$(gpg --batch --status-fd 1 --verify "$sig" "$file" 2>/dev/null || true)
+  set +e
+  status=$(gpg --batch --status-fd 1 --verify "$sig" "$file" 2>/dev/null)
+  verify_rc=$?
+  set -e
+  if [[ "$verify_rc" -ne 0 ]]; then
+    echo "[maka-verify-signatures] ERROR: gpg --verify exited ${verify_rc} for $artifact"
+    fail=1
+    continue
+  fi
   set +e
   fpr=$(printf '%s\n' "$status" | awk '
     $1=="[GNUPG:]" && ($2=="BADSIG" || $2=="ERRSIG" || $2=="EXPKEYSIG" || $2=="REVKEYSIG" || $2=="EXPSIG") { bad=1 }
@@ -84,9 +111,11 @@ for artifact in "${artifacts[@]}"; do
   for k in "${key_fprs[@]}"; do
     [[ "$k" == "$fpr" ]] && in_keys=1
   done
-  uid=$(gpg --batch --with-colons --list-keys "$fpr" 2>/dev/null | awk -F: '$1=="uid" {print $10; exit}')
+  # First uid, without the address part: reports carry no email addresses.
+  uid=$(gpg --batch --with-colons --list-keys "$fpr" 2>/dev/null | awk -F: '$1=="uid" && !n++ {print $10}' || true)
+  uid=$(printf '%s' "$uid" | sed -E 's/[[:space:]]*<[^>]*>//g')
   echo "[maka-verify-signatures] KEY_SUFFIX: ${fpr: -16}"
-  echo "[maka-verify-signatures] SIGNER_UID: ${uid:-unknown}"
+  echo "[maka-verify-signatures] SIGNER_NAME: ${uid:-unknown}"
   if [[ "$in_keys" -ne 1 ]]; then
     echo "[maka-verify-signatures] ERROR: signing key is not a primary key in KEYS"
     fail=1

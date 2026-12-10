@@ -15,8 +15,10 @@ if [[ ! -x "${JAVA_HOME}/bin/java" || ! -x "${HOME}/opt/maven/bin/mvn" ]]; then
   exit 1
 fi
 echo "[maka-apache-rat] JAVA_HOME=${JAVA_HOME}"
-echo "[maka-apache-rat] java: $("${JAVA_HOME}/bin/java" -version 2>&1 | head -1)"
-echo "[maka-apache-rat] mvn: $(mvn -version | head -1)"
+java_v=$("${JAVA_HOME}/bin/java" -version 2>&1)
+mvn_v=$(mvn -version 2>&1)
+echo "[maka-apache-rat] java: ${java_v%%$'\n'*}"
+echo "[maka-apache-rat] mvn: ${mvn_v%%$'\n'*}"
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 bash "${root}/stations/generic/apache-rat.sh"

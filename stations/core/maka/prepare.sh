@@ -47,6 +47,17 @@ install_checked() {
   mv "$work" "$dest"
 }
 
+# The one directory a tarball extracted into $1; fails on zero or several.
+only_dir() {
+  local list
+  list=$(find "$1" -mindepth 1 -maxdepth 1 -type d -print) || return 1
+  if [[ -z "$list" || "$list" == *$'\n'* ]]; then
+    echo "[maka-prepare] ERROR: expected one directory in $1" >&2
+    return 1
+  fi
+  printf '%s\n' "$list"
+}
+
 # RAT launcher: Temurin 17 and Maven 3.9.11.
 JAVA_HOME_PIN="${HOME}/opt/java-17"
 if [[ ! -x "${JAVA_HOME_PIN}/bin/java" ]]; then
@@ -55,9 +66,10 @@ if [[ ! -x "${JAVA_HOME_PIN}/bin/java" ]]; then
     "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz" \
     "$tarball" sha256 \
     "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4"
+  rm -rf "${HOME}/opt/temurin-extract"
   mkdir -p "${HOME}/opt/temurin-extract"
   tar -xzf "$tarball" -C "${HOME}/opt/temurin-extract"
-  extracted=$(find "${HOME}/opt/temurin-extract" -mindepth 1 -maxdepth 1 -type d | head -1)
+  extracted=$(only_dir "${HOME}/opt/temurin-extract")
   rm -rf "$JAVA_HOME_PIN"
   mv "$extracted" "$JAVA_HOME_PIN"
   rm -rf "${HOME}/opt/temurin-extract" "$tarball"
@@ -73,9 +85,10 @@ if [[ ! -x "${MAVEN_HOME}/bin/mvn" ]]; then
     "https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz" \
     "$tarball" sha512 \
     "bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978"
+  rm -rf "${HOME}/opt/maven-extract"
   mkdir -p "${HOME}/opt/maven-extract"
   tar -xzf "$tarball" -C "${HOME}/opt/maven-extract"
-  extracted=$(find "${HOME}/opt/maven-extract" -mindepth 1 -maxdepth 1 -type d | head -1)
+  extracted=$(only_dir "${HOME}/opt/maven-extract")
   rm -rf "$MAVEN_HOME"
   mv "$extracted" "$MAVEN_HOME"
   rm -rf "${HOME}/opt/maven-extract" "$tarball"

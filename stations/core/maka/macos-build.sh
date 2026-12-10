@@ -21,8 +21,15 @@ if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
   echo "$P ERROR: this script is for macOS on arm64"
   exit 1
 fi
-if [[ "$(id -un)" != "${MAKA_ISOLATED_USER:-makareview}" ]]; then
-  echo "$P ERROR: run only as the isolated account ${MAKA_ISOLATED_USER:-makareview}"
+# The isolated account is fixed, not caller-supplied, and checked with
+# absolute paths before PATH or HOME are trusted.
+ISOLATED_USER="makareview"
+if [[ "$(/usr/bin/id -u)" -eq 0 || "$(/usr/bin/id -un)" != "$ISOLATED_USER" ]]; then
+  echo "$P ERROR: run only as the isolated account ${ISOLATED_USER}"
+  exit 1
+fi
+if [[ "$HOME" != "/Users/${ISOLATED_USER}" ]]; then
+  echo "$P ERROR: HOME is not the isolated account's home"
   exit 1
 fi
 export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -32,7 +39,7 @@ for cmd in curl shasum tar xz gpg python3 git xcode-select clang; do
     exit 1
   fi
 done
-echo "$P USER: $(id -un) HOME: $HOME"
+echo "$P USER: ${ISOLATED_USER}"
 echo "$P OS: $(sw_vers -productName) $(sw_vers -productVersion) $(uname -m)"
 echo "$P Xcode: $(xcode-select -p)"
 echo "$P clang: $(clang --version | head -1)"
@@ -54,8 +61,18 @@ chmod 700 "$GNUPGHOME"
 key_fprs=$(gpg --batch --with-colons --import-options show-only --import KEYS 2>/dev/null | awk -F: '
   $1=="pub" {want=1; next}
   $1=="fpr" && want {print toupper($10); want=0}')
-gpg --batch --import KEYS >/dev/null 2>&1 || true
-status=$(gpg --batch --status-fd 1 --verify "$ARCHIVE.asc" "$ARCHIVE" 2>/dev/null || true)
+if [[ -z "$key_fprs" ]] || ! gpg --batch --import KEYS >/dev/null 2>&1; then
+  echo "$P ERROR: KEYS could not be read or imported"
+  exit 1
+fi
+set +e
+status=$(gpg --batch --status-fd 1 --verify "$ARCHIVE.asc" "$ARCHIVE" 2>/dev/null)
+verify_rc=$?
+set -e
+if [[ "$verify_rc" -ne 0 ]]; then
+  echo "$P ERROR: gpg --verify exited ${verify_rc}"
+  exit 1
+fi
 set +e
 fpr=$(printf '%s\n' "$status" | awk '
   $1=="[GNUPG:]" && ($2=="BADSIG" || $2=="ERRSIG" || $2=="EXPKEYSIG" || $2=="REVKEYSIG" || $2=="EXPSIG") { bad=1 }
@@ -116,10 +133,18 @@ echo "$P cargo-nextest: $(cargo nextest --version 2>&1 | head -1)"
 echo "$P cargo-deny: $(cargo deny --version 2>&1 | head -1)"
 
 cd "$WORK/build"
+if ! verbose=$(tar -tvzf "$WORK/artifacts/$ARCHIVE"); then
+  echo "$P ERROR: cannot list the archive"
+  exit 1
+fi
+if printf '%s\n' "$verbose" | grep -q '^[lh]'; then
+  echo "$P ERROR: archive contains link members"
+  exit 1
+fi
 tar -xzf "$WORK/artifacts/$ARCHIVE"
 tree="$WORK/build/apache-maka-0.3.0-incubating"
-if [[ ! -d "$tree" ]]; then
-  echo "$P ERROR: extracted tree not found"
+if [[ -L "$tree" || ! -d "$tree" ]]; then
+  echo "$P ERROR: extracted tree not found or is a link"
   exit 1
 fi
 cd "$tree"
