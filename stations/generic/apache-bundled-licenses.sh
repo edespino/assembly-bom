@@ -132,6 +132,11 @@ def coords(path):
             rest = parts[i + 1:]
             if len(rest) >= 4:
                 return ".".join(rest[:-3]), rest[-3], rest[-2]
+    # Coursier cache of another repository: the repository path before the
+    # group is unknown, so the group comes from pom.properties, if any.
+    for scheme in ("https", "http"):
+        if scheme in parts and len(parts) - parts.index(scheme) >= 6:
+            return "?", parts[-3], parts[-2]
     if len(parts) >= 4 and parts[-2] in ("jars", "bundles"):
         g, a = parts[-4], parts[-3]
         v = fn[len(a) + 1:-4] if fn.startswith(a + "-") else "?"
@@ -139,11 +144,19 @@ def coords(path):
     m = re.match(r"(.+?)-(\d[^/]*)\.jar$", fn)
     return ("?", m.group(1), m.group(2)) if m else ("?", fn[:-4], "?")
 
-def probe(path):
+def probe(path, a):
+    """First class entries, and the groupId from pom.properties of artifact a."""
     with zipfile.ZipFile(path) as z:
-        names = [n for n in z.namelist() if n.endswith(".class")
+        all_names = z.namelist()
+        names = [n for n in all_names if n.endswith(".class")
                  and not n.startswith("META-INF/") and not n.endswith("module-info.class")]
-    return names[:3]
+        group = None
+        for n in all_names:
+            m = re.match(r"META-INF/maven/([^/]+)/([^/]+)/pom\.properties$", n)
+            if m and m.group(2) == a:
+                group = m.group(1)
+                break
+    return names[:3], group
 
 deps, missing, unreadable = [], 0, []
 for line in open(cp_file):
@@ -157,10 +170,12 @@ for line in open(cp_file):
     if any(g == o or g.startswith(o + ".") for o in own):
         continue
     try:
-        pr = probe(p)
+        pr, pg = probe(p, a)
     except Exception:
         unreadable.append(p)
         continue
+    if g == "?" and pg:
+        g = pg
     deps.append((g, a, v, os.path.basename(p), pr))
 print(f"{P} CLASSPATH_DEPENDENCIES: {len(deps)}")
 print(f"{P} CLASSPATH_MISSING_FILES: {missing}")
@@ -246,6 +261,10 @@ for b in bins:
     lic_gav, not_gav = gavs(lic), gavs(notice)
     lines, by_coord, by_text = [], 0, 0
     for g, a, v in found:
+        if g == "?":
+            known = [k for k in lic_gav if k[1] == a]
+            if len(known) == 1:
+                g = known[0][0]
         if (g, a) in lic_gav:
             by_coord += 1
             if v not in lic_gav[(g, a)]:
@@ -262,6 +281,7 @@ for b in bins:
     print(f"{P} LICENSE_MATCH_BY_COORDINATE: {by_coord}")
     print(f"{P} LICENSE_MATCH_BY_TEXT: {by_text}")
     bundled_ga = {(g, a) for g, a, _ in found}
+    bundled_ga |= {k for k in lic_gav if ("?", k[1]) in bundled_ga}
     for (g, a), vs in sorted(lic_gav.items()):
         if (g, a) not in bundled_ga:
             for v in sorted(vs):

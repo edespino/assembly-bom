@@ -33,13 +33,18 @@ deps = {
   "com/ex/unused/9.0/unused-9.0.jar": ["com/ex/unused/U.class"],
   "org/apache/p/p-core/1.0/p-core-1.0.jar": ["org/apache/p/Core.class"],
 }
+# A coursier cache path from a repository other than Maven Central.
+zeta = os.path.join(work, "cache/coursier/v1/https/repo.example.org/releases/com/ex/zeta/1.0/zeta-1.0.jar")
+os.makedirs(os.path.dirname(zeta), exist_ok=True)
+open(zeta, "wb").write(zbytes(["com/ex/zeta/Z.class"]))
 with open(os.path.join(work, "cp.txt"), "w") as f:
     for rel, cl in deps.items():
         path = os.path.join(repo, rel); os.makedirs(os.path.dirname(path), exist_ok=True)
         open(path, "wb").write(zbytes(cl)); f.write(path + "\n")
+    f.write(zeta + "\n")
 with open(os.path.join(work, "cp-missing.txt"), "w") as f:
     f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
-asm = zbytes(["com/ex/alpha/A.class", "com/ex/beta/B.class", "com/ex/delta/D.class", "com/ex/eps/E.class", "org/apache/p/Core.class"])
+asm = zbytes(["com/ex/zeta/Z.class", "com/ex/alpha/A.class", "com/ex/beta/B.class", "com/ex/delta/D.class", "com/ex/eps/E.class", "org/apache/p/Core.class"])
 def bintar(case, files, top="p-1.0/"):
     d = os.path.join(work, case, "parts", "p-artifacts"); os.makedirs(d, exist_ok=True)
     os.makedirs(os.path.join(work, case, "parts", "p", "p-1.0-src"), exist_ok=True)
@@ -55,7 +60,7 @@ bintar("bad", {
   "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other, "lib/stray-1.0.jar": zbytes(["x/Y.class"]),
   "extra/stray-1.0.jar": zbytes(["x/Z.class"])})
 bintar("clean", {
-  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:gamma:3.0\ncom.ex:delta:1.2\ncom.ex:eps:1.0\n",
+  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:gamma:3.0\ncom.ex:delta:1.2\ncom.ex:eps:1.0\ncom.ex:zeta:1.0\n",
   "NOTICE": b"com.ex:alpha:1.0\n",
   "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other}, top="")
 bintar("corrupt", {"LICENSE": b"com.ex:alpha:1.0\n", "lib/p-assembly-1.0.jar": asm, "lib/broken.jar": b"not a zip"})
@@ -70,13 +75,13 @@ for want in 'BUNDLED_NOT_IN_LICENSE com.ex:beta:2.0' 'LICENSE_VERSION_DIFFERS co
             'LICENSE_ONLY com.ex:onlyhere:1.0' 'LICENSE_ONLY other.group:eps:1.0' \
             'LICENSE_NOTICE_DIFFER com.ex:alpha NOTICE=1.1 LICENSE=1.0' \
             'SHIPPED_JAR_NOT_ON_CLASSPATH p-1.0/lib/stray-1.0.jar' 'SHIPPED_JAR_NOT_ON_CLASSPATH p-1.0/extra/stray-1.0.jar' \
-            'BUNDLED_DEPENDENCIES: 5' 'RESULT: FINDINGS'; do
+            'BUNDLED_DEPENDENCIES: 6' 'RESULT: FINDINGS'; do
   has bad "$want"
 done
 grep -q 'unused\|p-core\|p-assembly' "$work/log-bad" && { cat "$work/log-bad"; fail "unused, own group or own jar flagged"; }
 
 run clean || { cat "$work/log-clean"; fail "clean should exit 0"; }
-has clean 'LICENSE_FILES: LICENSE'; has clean 'BUNDLED_DEPENDENCIES: 5'; has clean 'RESULT: PASS'
+has clean 'LICENSE_FILES: LICENSE'; has clean 'BUNDLED_DEPENDENCIES: 6'; has clean 'RESULT: PASS'
 
 if run corrupt; then cat "$work/log-corrupt"; fail "unreadable shipped jar should exit 1"; fi
 has corrupt 'UNREADABLE_SHIPPED_JAR: p-1.0/lib/broken.jar'; has corrupt 'RESULT: INCOMPLETE'
