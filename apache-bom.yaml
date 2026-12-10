@@ -445,6 +445,33 @@ products:
             - build
             - test
 
+        # Apache OpenServerless 0.9.0-incubating RC9. One source tar.
+        # Header checker is license-eye (.licenserc.yaml). Do not run RAT.
+        # Documented build is task build. The Ubuntu wrapper is not this host.
+        - name: openserverless
+          env:
+            RELEASE_VERSION: "0.9.0"
+            RELEASE_CANDIDATE: "RC9"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/openserverless/0.9.0-incubating-RC9"
+            KEYS_URL: "https://downloads.apache.org/incubator/openserverless/KEYS"
+            SOURCE_REPO: "https://github.com/apache/openserverless.git"
+            SOURCE_TAG: "v0.9.0-incubating-RC9"
+            RELEASE_COMMIT: "1d239bc5ad1772962638b908c8283f376b6b321c"
+            SIGNING_KEY_ID: "CEBE1A0116BE6665"
+          steps:
+            - prepare
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - verify-signatures
+            - apache-extract-discovered
+            - apache-compare-to-tag
+            - apache-validate-release-structure
+            - apache-validate-compliance
+            - license-eye
+            - apache-review-license-compliance
+            - build
+            - test
+
       # Build tool dependencies
       dependencies:
         - name: sbt
