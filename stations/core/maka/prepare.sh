@@ -172,9 +172,12 @@ for tool in just cargo-nextest cargo-deny; do
     echo "[maka-prepare] Installed after launch: $tool"
   fi
 done
-echo "[maka-prepare] just: $(just --version)"
-echo "[maka-prepare] cargo-nextest: $(cargo nextest --version 2>&1 | head -1)"
-echo "[maka-prepare] cargo-deny: $(cargo deny --version 2>&1 | head -1)"
+just_v=$(just --version)
+nextest_v=$(cargo nextest --version 2>&1)
+deny_v=$(cargo deny --version 2>&1)
+echo "[maka-prepare] just: ${just_v}"
+echo "[maka-prepare] cargo-nextest: ${nextest_v%%$'\n'*}"
+echo "[maka-prepare] cargo-deny: ${deny_v%%$'\n'*}"
 
 if [[ -n "$default_java" ]]; then
   now=$(command -v java || true)

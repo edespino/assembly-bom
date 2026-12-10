@@ -32,8 +32,17 @@ if ! verbose=$(tar -tvzf "$archive"); then
   echo "[maka-extract-source] ERROR: cannot list archive members"
   exit 1
 fi
-if printf '%s\n' "$verbose" | grep -q '^[lh]'; then
+# Scan the whole listing without a pipe: grep 0 is a link, 1 is none, other
+# is a scan failure.
+set +e
+grep -q '^[lh]' <<< "$verbose"
+link_rc=$?
+set -e
+if [[ "$link_rc" -eq 0 ]]; then
   echo "[maka-extract-source] ERROR: archive contains link members"
+  exit 1
+elif [[ "$link_rc" -ne 1 ]]; then
+  echo "[maka-extract-source] ERROR: link scan failed (grep exit ${link_rc})"
   exit 1
 fi
 prefix=""
@@ -89,13 +98,14 @@ if [[ ! -r "$tree" || ! -x "$tree" ]]; then
   echo "[maka-extract-source] ERROR: extracted tree is not readable and searchable"
   exit 1
 fi
-# Every directory readable and searchable, every file readable, no symlink.
-if ! bad=$(cd "$tree" && find . \( -type l -o -type d \( ! -readable -o ! -executable \) -o -type f ! -readable \) -print -quit); then
+# Every directory readable and searchable, every file readable, no symlink,
+# no file with a second hard link.
+if ! bad=$(cd "$tree" && find . \( -type l -o -type f -links +1 -o -type d \( ! -readable -o ! -executable \) -o -type f ! -readable \) -print -quit); then
   echo "[maka-extract-source] ERROR: find could not walk the extracted tree"
   exit 1
 fi
 if [[ -n "$bad" ]]; then
-  echo "[maka-extract-source] ERROR: unreadable entry or symlink in the extracted tree: ${bad#./}"
+  echo "[maka-extract-source] ERROR: unreadable entry, symlink or hard link in the extracted tree: ${bad#./}"
   exit 1
 fi
 echo "[maka-extract-source] Tree: $tree"

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Re-run gpg --verify with status output. The vote call names no signing key,
 # so require exactly one VALIDSIG whose primary fingerprint is one of the
-# fingerprints in KEYS_URL. Print the signer name (no address) and the
-# 16-character tail, not the fingerprint.
+# fingerprints in KEYS_URL. Print only the 16-character tail of the
+# fingerprint, not the fingerprint or the uid.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
@@ -71,7 +71,7 @@ for artifact in "${artifacts[@]}"; do
     fail=1
     continue
   fi
-  expected=$(awk '{print $1}' "$sha")
+  expected=$(awk 'NR==1 {print tolower($1)}' "$sha")
   actual=$(sha512sum "$file" | awk '{print $1}')
   if [[ "$expected" != "$actual" ]]; then
     echo "[maka-verify-signatures] ERROR: SHA-512 mismatch for $artifact"
@@ -111,11 +111,8 @@ for artifact in "${artifacts[@]}"; do
   for k in "${key_fprs[@]}"; do
     [[ "$k" == "$fpr" ]] && in_keys=1
   done
-  # First uid, without the address part: reports carry no email addresses.
-  uid=$(gpg --batch --with-colons --list-keys "$fpr" 2>/dev/null | awk -F: '$1=="uid" && !n++ {print $10}' || true)
-  uid=$(printf '%s' "$uid" | sed -E 's/[[:space:]]*<[^>]*>//g')
+  # The key suffix only: a uid can carry an email address.
   echo "[maka-verify-signatures] KEY_SUFFIX: ${fpr: -16}"
-  echo "[maka-verify-signatures] SIGNER_NAME: ${uid:-unknown}"
   if [[ "$in_keys" -ne 1 ]]; then
     echo "[maka-verify-signatures] ERROR: signing key is not a primary key in KEYS"
     fail=1

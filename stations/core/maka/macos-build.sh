@@ -17,7 +17,7 @@ NODE_SHA256="57b68150e469154b550b3c7cc37311c53daeeb8517641d601e40c53e4c8ce26a"
 WORK="${HOME}/maka-review"
 P="[maka-macos]"
 
-if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
+if [[ "$(/usr/bin/uname -s)" != "Darwin" || "$(/usr/bin/uname -m)" != "arm64" ]]; then
   echo "$P ERROR: this script is for macOS on arm64"
   exit 1
 fi
@@ -39,7 +39,6 @@ for cmd in curl shasum tar xz gpg python3 git xcode-select clang; do
     exit 1
   fi
 done
-echo "$P USER: ${ISOLATED_USER}"
 echo "$P OS: $(sw_vers -productName) $(sw_vers -productVersion) $(uname -m)"
 echo "$P Xcode: $(xcode-select -p)"
 echo "$P clang: $(clang --version | head -1)"
@@ -137,8 +136,12 @@ if ! verbose=$(tar -tvzf "$WORK/artifacts/$ARCHIVE"); then
   echo "$P ERROR: cannot list the archive"
   exit 1
 fi
-if printf '%s\n' "$verbose" | grep -q '^[lh]'; then
-  echo "$P ERROR: archive contains link members"
+set +e
+grep -q '^[lh]' <<< "$verbose"
+link_rc=$?
+set -e
+if [[ "$link_rc" -ne 1 ]]; then
+  echo "$P ERROR: archive contains link members, or the scan failed (grep exit ${link_rc})"
   exit 1
 fi
 tar -xzf "$WORK/artifacts/$ARCHIVE"
@@ -148,7 +151,15 @@ if [[ -L "$tree" || ! -d "$tree" ]]; then
   exit 1
 fi
 cd "$tree"
-echo "$P Tree: $tree"
+if ! links=$(/usr/bin/find "$tree" \( -type l -o -type f -links +1 \) -print); then
+  echo "$P ERROR: find could not walk the extracted tree"
+  exit 1
+fi
+if [[ -n "$links" ]]; then
+  echo "$P ERROR: symlink or hard link in the extracted tree"
+  exit 1
+fi
+echo "$P Tree: $(basename "$tree")"
 
 step() {
   local label=$1
