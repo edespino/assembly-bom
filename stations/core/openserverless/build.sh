@@ -19,16 +19,25 @@ export GIT_AUTHOR_EMAIL=review@localhost
 export GIT_COMMITTER_NAME=review
 export GIT_COMMITTER_EMAIL=review@localhost
 
-mapfile -t trees < <(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print)
-if [[ ${#trees[@]} -ne 1 ]]; then
-  echo "[openserverless-build] ERROR: expected one extracted tree, found ${#trees[@]}"
+if ! top_list=$(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 ! -name '.*' -print); then
+  echo "[openserverless-build] ERROR: cannot list $COMPONENT_DIR"
   exit 1
 fi
-tree="${trees[0]}"
-if [[ ! -f "$tree/Taskfile.yml" || ! -f "$tree/README.md" ]]; then
-  echo "[openserverless-build] ERROR: extracted tree has no Taskfile.yml and README.md"
+if [[ -z "$top_list" || "$top_list" == *$'\n'* ]]; then
+  echo "[openserverless-build] ERROR: expected one extracted tree"
   exit 1
 fi
+tree=$top_list
+if [[ -L "$tree" || ! -d "$tree" || ! -r "$tree" || ! -x "$tree" ]]; then
+  echo "[openserverless-build] ERROR: extracted tree is not a readable directory"
+  exit 1
+fi
+for doc in Taskfile.yml README.md; do
+  if [[ ! -f "$tree/$doc" || -L "$tree/$doc" || ! -r "$tree/$doc" ]]; then
+    echo "[openserverless-build] ERROR: $doc is not a readable regular file in the tree"
+    exit 1
+  fi
+done
 if ! grep -q 'task build' "$tree/README.md"; then
   echo "[openserverless-build] ERROR: README.md does not document task build"
   exit 1
@@ -43,8 +52,13 @@ echo "[openserverless-build] task: $(task --version)"
 echo "[openserverless-build] tree: $tree"
 set +e
 (cd "$tree" && task build) 2>&1 | tee "$log"
-build_rc=${PIPESTATUS[0]}
+st=("${PIPESTATUS[@]}")
 set -e
+build_rc=${st[0]}
+if [[ "${st[1]}" -ne 0 ]]; then
+  echo "[openserverless-build] ERROR: could not write $log"
+  exit 1
+fi
 echo "[openserverless-build] TASK_BUILD_EXIT: $build_rc"
 if [[ "$build_rc" -ne 0 ]]; then
   echo "[openserverless-build] RESULT: FAIL"

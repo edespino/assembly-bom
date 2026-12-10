@@ -13,12 +13,25 @@ PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
 COMPONENT_DIR="$PARTS_DIR/$NAME"
 export PATH="${HOME}/opt/kind:${HOME}/opt/task/bin:/opt/go/bin:/usr/local/bin:${PATH}"
 
-mapfile -t trees < <(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print)
-if [[ ${#trees[@]} -ne 1 ]]; then
-  echo "[openserverless-test] ERROR: expected one extracted tree, found ${#trees[@]}"
+if ! top_list=$(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 ! -name '.*' -print); then
+  echo "[openserverless-test] ERROR: cannot list $COMPONENT_DIR"
   exit 1
 fi
-tree="${trees[0]}"
+if [[ -z "$top_list" || "$top_list" == *$'\n'* ]]; then
+  echo "[openserverless-test] ERROR: expected one extracted tree"
+  exit 1
+fi
+tree=$top_list
+if [[ -L "$tree" || ! -d "$tree" || ! -r "$tree" || ! -x "$tree" ]]; then
+  echo "[openserverless-test] ERROR: extracted tree is not a readable directory"
+  exit 1
+fi
+for doc in Taskfile.yml README.md; do
+  if [[ ! -f "$tree/$doc" || -L "$tree/$doc" || ! -r "$tree/$doc" ]]; then
+    echo "[openserverless-test] ERROR: $doc is not a readable regular file in the tree"
+    exit 1
+  fi
+done
 if ! grep -q 'task test' "$tree/README.md"; then
   echo "[openserverless-test] ERROR: README.md does not document task test"
   exit 1
@@ -33,8 +46,13 @@ echo "[openserverless-test] kind: $(kind version)"
 echo "[openserverless-test] tree: $tree"
 set +e
 (cd "$tree" && task test) 2>&1 | tee "$log"
-test_rc=${PIPESTATUS[0]}
+st=("${PIPESTATUS[@]}")
 set -e
+test_rc=${st[0]}
+if [[ "${st[1]}" -ne 0 ]]; then
+  echo "[openserverless-test] ERROR: could not write $log"
+  exit 1
+fi
 echo "[openserverless-test] TASK_TEST_EXIT: $test_rc"
 if [[ "$test_rc" -ne 0 ]]; then
   echo "[openserverless-test] RESULT: FAIL"

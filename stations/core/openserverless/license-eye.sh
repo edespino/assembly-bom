@@ -22,23 +22,36 @@ if [[ ! -x "$EYE_BIN" ]]; then
   echo "[openserverless-license-eye] ERROR: license-eye missing. Run prepare first."
   exit 1
 fi
-mapfile -t trees < <(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print)
-if [[ ${#trees[@]} -ne 1 ]]; then
-  echo "[openserverless-license-eye] ERROR: expected one extracted tree, found ${#trees[@]}"
+if ! top_list=$(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 ! -name '.*' -print); then
+  echo "[openserverless-license-eye] ERROR: cannot list $COMPONENT_DIR"
   exit 1
 fi
-tree="${trees[0]}"
+if [[ -z "$top_list" || "$top_list" == *$'\n'* ]]; then
+  echo "[openserverless-license-eye] ERROR: expected one extracted tree"
+  exit 1
+fi
+tree=$top_list
+if [[ -L "$tree" || ! -d "$tree" || ! -r "$tree" || ! -x "$tree" ]]; then
+  echo "[openserverless-license-eye] ERROR: extracted tree is not a readable directory"
+  exit 1
+fi
 tag_clone="$out/git-tag"
-cfg="$tag_clone/.licenserc.yaml"
-if [[ ! -f "$cfg" ]]; then
-  echo "[openserverless-license-eye] ERROR: no .licenserc.yaml in the tag clone ($tag_clone)"
-  exit 1
-fi
-clone_head=$(git -C "$tag_clone" rev-parse HEAD)
+clone_head=$(git -C "$tag_clone" rev-parse --verify 'HEAD^{commit}')
 if [[ "$clone_head" != "${RELEASE_COMMIT:?Missing RELEASE_COMMIT}" ]]; then
   echo "[openserverless-license-eye] ERROR: tag clone is ${clone_head}, not RELEASE_COMMIT"
   exit 1
 fi
+# The config is the committed blob at RELEASE_COMMIT, a regular file, not
+# the worktree path.
+cfg_mode=$(git -C "$tag_clone" ls-tree "$RELEASE_COMMIT" -- .licenserc.yaml | awk '{print $1}')
+if [[ "$cfg_mode" != "100644" && "$cfg_mode" != "100755" ]]; then
+  echo "[openserverless-license-eye] ERROR: .licenserc.yaml at RELEASE_COMMIT is not a regular file"
+  exit 1
+fi
+cfg_dir=$(mktemp -d)
+trap 'rm -rf "$cfg_dir"' EXIT
+cfg="$cfg_dir/licenserc.yaml"
+git -C "$tag_clone" show "${RELEASE_COMMIT}:.licenserc.yaml" > "$cfg"
 if [[ -f "$tree/.licenserc.yaml" ]]; then
   echo "[openserverless-license-eye] Archive also has .licenserc.yaml. The check uses the tag copy."
 else
@@ -48,8 +61,13 @@ echo "[openserverless-license-eye] Config: $cfg at $clone_head"
 log="$out/license-eye-header.log"
 set +e
 (cd "$tree" && "$EYE_BIN" header check -c "$cfg" -v info) 2>&1 | tee "$log"
-eye_rc=${PIPESTATUS[0]}
+st=("${PIPESTATUS[@]}")
 set -e
+eye_rc=${st[0]}
+if [[ "${st[1]}" -ne 0 ]]; then
+  echo "[openserverless-license-eye] ERROR: could not write $log"
+  exit 1
+fi
 echo "[openserverless-license-eye] LICENSE_EYE_EXIT: $eye_rc"
 grep -E 'Totally checked|valid|invalid|ignored' "$log" | tail -8 | sed 's/^/[openserverless-license-eye] /' || true
 if [[ "$eye_rc" -ne 0 ]]; then

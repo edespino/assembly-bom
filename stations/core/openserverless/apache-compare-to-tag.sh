@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Parent-tag compare, then the nine gitlinks. The signed archive includes
-# the submodule trees. The generic step treats those files as unexpected
-# because a parent clone does not expand gitlinks. A byte match to the
-# pinned submodule commit is the tag. A content mismatch still fails.
+# Parent-tag compare, then the gitlinks. The signed archive includes the
+# submodule trees. The generic step treats those files as unexpected
+# because a parent clone does not expand gitlinks. This step accepts a
+# generic FAIL only when every other generic count is zero, the clone is
+# RELEASE_COMMIT, each gitlink path in the archive holds exactly the files,
+# links and bytes of its pinned submodule commit, and the generic count of
+# unexpected archive files equals the files under those gitlink paths.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then
-  echo "[openserverless-compare] ERROR: this step is openserverless-only (NAME=${NAME})" >&2
+  echo "[openserverless-compare] ERROR: this step is openserverless-only" >&2
   exit 1
 fi
+RELEASE_COMMIT="${RELEASE_COMMIT:?Missing RELEASE_COMMIT}"
+P="[openserverless-compare]"
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 GENERIC="$HERE/../../generic/apache-compare-to-tag.sh"
@@ -18,104 +23,184 @@ COMPONENT_DIR="$PARTS_DIR/$NAME"
 out="$PARTS_DIR/review-output/$NAME"
 clone="$out/git-tag"
 mkdir -p "$out"
+glog="$out/compare-generic.log"
 
 set +e
-bash "$GENERIC" | tee "$out/compare-generic.log"
-generic_rc=${PIPESTATUS[0]}
+bash "$GENERIC" | tee "$glog"
+st=("${PIPESTATUS[@]}")
 set -e
-if [[ "$generic_rc" -eq 0 ]]; then
-  echo "[openserverless-compare] generic compare passed"
-  exit 0
-fi
-if ! grep -q 'CONTENT_DIFF_COUNT: 0' "$out/compare-generic.log"; then
-  echo "[openserverless-compare] ERROR: parent content differs. Not a submodule-only miss."
+generic_rc=${st[0]}
+if [[ "${st[1]}" -ne 0 ]]; then
+  echo "$P ERROR: could not write $glog"
   exit 1
 fi
 
-mapfile -t trees < <(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print)
-if [[ ${#trees[@]} -ne 1 ]]; then
-  echo "[openserverless-compare] ERROR: expected one extracted tree, found ${#trees[@]}"
-  exit 1
-fi
-tree="${trees[0]}"
-if [[ ! -d "$clone/.git" ]]; then
-  echo "[openserverless-compare] ERROR: tag clone missing at $clone"
-  exit 1
-fi
-
-declare -A link_sha=()
-declare -A link_url=()
-while read -r mode _ sha path; do
-  [[ "$mode" == "160000" ]] || continue
-  link_sha["$path"]="$sha"
-done < <(git -C "$clone" ls-tree -r HEAD)
-while IFS= read -r line || [[ -n "$line" ]]; do
-  if [[ "$line" =~ ^[[:space:]]*path[[:space:]]*=[[:space:]]*(.+)$ ]]; then
-    current_path="${BASH_REMATCH[1]}"
-  elif [[ "$line" =~ ^[[:space:]]*url[[:space:]]*=[[:space:]]*(.+)$ && -n "${current_path:-}" ]]; then
-    link_url["$current_path"]="${BASH_REMATCH[1]}"
+# One summary value from the generic log; a missing or repeated line fails.
+count_of() {
+  local key=$1 vals
+  vals=$(grep -E "^\[compare-to-tag\] ${key}: [0-9]+$" "$glog" | sed -E 's/.*: //') || true
+  if [[ -z "$vals" || "$vals" == *$'\n'* ]]; then
+    echo "$P ERROR: generic summary ${key} missing or repeated" >&2
+    return 1
   fi
-done < "$clone/.gitmodules"
-
-list_files() {
-  local base=$1
-  find "$base" -type f ! -path '*/.git/*' -printf '%P\n' | sort
+  printf '%s' "$vals"
 }
 
-archive_list=$(mktemp)
-tag_list=$(mktemp)
-trap 'rm -f "$archive_list" "$tag_list"' EXIT
-list_files "$tree" > "$archive_list"
-list_files "$clone" > "$tag_list"
-mapfile -t only_archive < <(comm -23 "$archive_list" "$tag_list")
-
-work=$(mktemp -d)
-fail=0
-checked=0
-for path in "${!link_sha[@]}"; do
-  sha="${link_sha[$path]}"
-  url="${link_url[$path]:-}"
-  if [[ -z "$url" ]]; then
-    echo "[openserverless-compare] ERROR: no .gitmodules url for $path"
+if [[ "$generic_rc" -ne 0 ]]; then
+  if [[ "$generic_rc" -ne 1 ]] || ! grep -qx '\[compare-to-tag\] RESULT: FAIL' "$glog"; then
+    echo "$P ERROR: generic compare did not finish (exit ${generic_rc})"
     exit 1
   fi
-  echo "[openserverless-compare] submodule $path $sha"
-  dest="$work/$path"
-  mkdir -p "$dest"
-  git -C "$dest" init -q
-  git -C "$dest" remote add origin "$url"
-  git -C "$dest" fetch --depth 1 origin "$sha"
-  git -C "$dest" checkout -q FETCH_HEAD
-done
+  for key in APPLEDOUBLE_COUNT DS_STORE_COUNT CONTENT_DIFF_COUNT LINK_UNEXPECTED; do
+    v=$(count_of "$key") || exit 1
+    if [[ "$v" != "0" ]]; then
+      echo "$P ERROR: generic ${key} is ${v}. Not a submodule-only difference."
+      exit 1
+    fi
+  done
+  unexpected=$(count_of ONLY_ARCHIVE_UNEXPECTED) || exit 1
+  echo "$P generic FAIL: ${unexpected} archive-only files; checking them against the gitlinks"
+else
+  unexpected=0
+  echo "$P generic compare passed; checking the gitlinks"
+fi
 
-for rel in "${only_archive[@]}"; do
-  top="${rel%%/*}"
-  if [[ -z "${link_sha[$top]:-}" || "$rel" != */* ]]; then
-    echo "[openserverless-compare] ERROR: archive file is not under a gitlink: $rel"
-    fail=1
-    continue
-  fi
-  src="$tree/$rel"
-  sub="${rel#*/}"
-  pinned="$work/$top/$sub"
-  if [[ ! -f "$pinned" ]]; then
-    echo "[openserverless-compare] ERROR: not in pinned submodule commit: $rel"
-    fail=1
-    continue
-  fi
-  if ! cmp -s "$src" "$pinned"; then
-    echo "[openserverless-compare] ERROR: content differs from pinned submodule: $rel"
-    fail=1
-    continue
-  fi
-  checked=$((checked + 1))
-done
-rm -rf "$work"
-echo "[openserverless-compare] SUBMODULE_FILES_MATCHED: $checked"
-echo "[openserverless-compare] SUBMODULE_FAIL: $fail"
-if [[ "$fail" -ne 0 ]]; then
-  echo "[openserverless-compare] RESULT: FAIL"
+if ! top_list=$(find "$COMPONENT_DIR" -mindepth 1 -maxdepth 1 ! -name '.*' -print); then
+  echo "$P ERROR: cannot list $COMPONENT_DIR"
   exit 1
 fi
-echo "[openserverless-compare] RESULT: PASS"
+if [[ -z "$top_list" || "$top_list" == *$'\n'* ]]; then
+  echo "$P ERROR: expected one extracted tree"
+  exit 1
+fi
+tree=$top_list
+if [[ -L "$tree" || ! -d "$tree" || ! -r "$tree" || ! -x "$tree" ]]; then
+  echo "$P ERROR: extracted tree is not a readable directory"
+  exit 1
+fi
+if [[ ! -d "$clone/.git" ]]; then
+  echo "$P ERROR: tag clone missing at $clone"
+  exit 1
+fi
+head=$(git -C "$clone" rev-parse --verify 'HEAD^{commit}')
+if [[ "$head" != "$RELEASE_COMMIT" ]]; then
+  echo "$P ERROR: tag clone is ${head}, not RELEASE_COMMIT"
+  exit 1
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# Gitlinks of the pinned commit, NUL-delimited.
+git -C "$clone" ls-tree -r -z "$RELEASE_COMMIT" > "$work/tree.z"
+declare -A link_sha=()
+while IFS= read -r -d '' entry; do
+  meta=${entry%%$'\t'*}
+  path=${entry#*$'\t'}
+  read -r mode type sha <<< "$meta"
+  [[ "$mode" == "160000" && "$type" == "commit" ]] || continue
+  link_sha["$path"]=$sha
+done < "$work/tree.z"
+if [[ ${#link_sha[@]} -eq 0 ]]; then
+  echo "$P ERROR: no gitlinks at RELEASE_COMMIT"
+  exit 1
+fi
+
+# Submodule URLs from the committed .gitmodules blob, not the worktree.
+declare -A name_path=()
+declare -A name_url=()
+git -C "$clone" config -z --blob "${RELEASE_COMMIT}:.gitmodules" \
+  --get-regexp '^submodule\..*\.(path|url)$' > "$work/modules.z"
+while IFS= read -r -d '' rec; do
+  key=${rec%%$'\n'*}
+  val=${rec#*$'\n'}
+  sub=${key#submodule.}
+  case "$key" in
+    *.path) name_path["${sub%.path}"]=$val ;;
+    *.url) name_url["${sub%.url}"]=$val ;;
+  esac
+done < "$work/modules.z"
+declare -A link_url=()
+for n in "${!name_path[@]}"; do
+  link_url["${name_path[$n]}"]=${name_url[$n]:-}
+done
+
+# Type-aware, NUL-delimited manifest: "f <path>", "l <path> -> <target>",
+# or "x <path>" for any other non-directory entry.
+manifest() {
+  local base=$1 dest=$2
+  (cd "$base" && find . -name .git -prune -o \
+    \( -type f -printf 'f %P\0' \) -o \
+    \( -type l -printf 'l %P -> %l\0' \) -o \
+    \( ! -type d -printf 'x %P\0' \)) > "$dest.raw"
+  sort -z "$dest.raw" > "$dest"
+}
+
+fail=0
+checked=0
+under_links=0
+for path in "${!link_sha[@]}"; do
+  sha=${link_sha[$path]}
+  url=${link_url[$path]:-}
+  if [[ -z "$url" ]]; then
+    echo "$P ERROR: no .gitmodules url for $path"
+    exit 1
+  fi
+  echo "$P submodule $path $sha"
+  dest="$work/sub/$path"
+  mkdir -p "$dest"
+  git -C "$dest" init -q
+  git -C "$dest" fetch -q --depth 1 "$url" "$sha"
+  git -C "$dest" checkout -q --detach FETCH_HEAD
+  got=$(git -C "$dest" rev-parse --verify 'HEAD^{commit}')
+  if [[ "$got" != "$sha" ]]; then
+    echo "$P ERROR: fetched ${got} for $path, not the pinned ${sha}"
+    exit 1
+  fi
+  if [[ -L "$tree/$path" || ! -d "$tree/$path" ]]; then
+    echo "$P ERROR: archive has no directory for gitlink $path"
+    fail=1
+    continue
+  fi
+  manifest "$tree/$path" "$work/a.m"
+  manifest "$dest" "$work/p.m"
+  only_a=$(comm -z -23 "$work/a.m" "$work/p.m" | tr '\0' '\n')
+  only_p=$(comm -z -13 "$work/a.m" "$work/p.m" | tr '\0' '\n')
+  if [[ -n "$only_a" ]]; then
+    echo "$P ERROR: in the archive, not in the pinned $path:"
+    printf '%s\n' "$only_a" | sed -n '1,20p' | sed "s#^#$P   #"
+    fail=1
+  fi
+  if [[ -n "$only_p" ]]; then
+    echo "$P ERROR: in the pinned $path, not in the archive:"
+    printf '%s\n' "$only_p" | sed -n '1,20p' | sed "s#^#$P   #"
+    fail=1
+  fi
+  while IFS= read -r -d '' rec; do
+    [[ "$rec" == f\ * ]] || continue
+    under_links=$((under_links + 1))
+    rel=${rec#f }
+    if ! cmp -s "$tree/$path/$rel" "$dest/$rel"; then
+      echo "$P ERROR: content differs from pinned submodule: $path/$rel"
+      fail=1
+      continue
+    fi
+    checked=$((checked + 1))
+  done < "$work/a.m"
+done
+
+# The generic count of unexpected archive files must be exactly the files
+# under the gitlink paths: none elsewhere in the archive.
+if [[ "$unexpected" -ne "$under_links" ]]; then
+  echo "$P ERROR: generic ONLY_ARCHIVE_UNEXPECTED is ${unexpected}, files under gitlinks are ${under_links}"
+  fail=1
+fi
+
+echo "$P SUBMODULE_FILES_MATCHED: $checked"
+echo "$P SUBMODULE_FAIL: $fail"
+if [[ "$fail" -ne 0 ]]; then
+  echo "$P RESULT: FAIL"
+  exit 1
+fi
+echo "$P RESULT: PASS"
 exit 0
