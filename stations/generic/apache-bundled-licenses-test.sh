@@ -57,7 +57,7 @@ with open(os.path.join(work, "cp-mixed.txt"), "w") as f:
     f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
 # First party: a repository jar, a build-output jar, and a jar whose group
 # (org.apache.p) is known only from its cached .pom.
-tgt = os.path.join(work, "src/p-1.0/core/target/p-core-1.0.jar")
+tgt = os.path.join(work, "own/parts/p/p-1.0-src/core/target/p-core-1.0.jar")
 os.makedirs(os.path.dirname(tgt), exist_ok=True); open(tgt, "wb").write(zbytes(["org/apache/p/T.class"]))
 ext = os.path.join(work, "cache/coursier/v1/https/repo.example.org/x/org/apache/p/p-ext/1.0/p-ext-1.0.jar")
 os.makedirs(os.path.dirname(ext), exist_ok=True); open(ext, "wb").write(zbytes(["org/apache/p/X.class"]))
@@ -66,6 +66,11 @@ with open(os.path.join(work, "cp-own.txt"), "w") as f:
     f.write(os.path.join(repo, "org/apache/p/p-core/1.0/p-core-1.0.jar") + "\n" + tgt + "\n" + ext + "\n")
 with open(os.path.join(work, "cp-target.txt"), "w") as f:
     f.write(tgt + "\n")
+# A dependency whose repository path contains /target/ is not first party.
+tdep = os.path.join(repo, "com/target/tlib/1.0/tlib-1.0.jar")
+os.makedirs(os.path.dirname(tdep), exist_ok=True); open(tdep, "wb").write(zbytes(["com/target/T.class"]))
+with open(os.path.join(work, "cp-tdep.txt"), "w") as f:
+    f.write(tdep + "\n")
 with open(os.path.join(work, "cp-missing.txt"), "w") as f:
     f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
 asm = zbytes(["com/ex/omega/O.class", "com/ex/zeta/Z.class", "com/ex/alpha/A.class", "com/ex/beta/B.class", "com/ex/delta/D.class", "com/ex/eps/E.class", "org/apache/p/Core.class"])
@@ -73,6 +78,9 @@ def bintar(case, files, top="p-1.0/", dup=None):
     d = os.path.join(work, case, "parts", "p-artifacts"); os.makedirs(d, exist_ok=True)
     os.makedirs(os.path.join(work, case, "parts", "p", "p-1.0-src"), exist_ok=True)
     with tarfile.open(os.path.join(d, "p-1.0-bin.tar.gz"), "w:gz") as t:
+        dirs = sorted({top + n.rsplit("/", 1)[0] for n in files if "/" in n})
+        for dn in dirs:
+            ti = tarfile.TarInfo(dn); ti.type = tarfile.DIRTYPE; t.addfile(ti)
         for n, data in list(files.items()) + ([(dup, files[dup])] if dup else []):
             ti = tarfile.TarInfo(top + n); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
 # gamma ships as its own jar file whose classes differ from the dependency's
@@ -86,7 +94,16 @@ bintar("bad", {
 bintar("clean", {
   "LICENSE": b"com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:gamma:3.0\ncom.ex:delta:1.2\ncom.ex:eps:1.0\ncom.ex:zeta:1.0\nomega 1.0\n",
   "NOTICE": b"com.ex:alpha:1.0\n",
-  "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other}, top="")
+  "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other,
+  "LICENSES/LICENSE-alpha.txt": b"MIT\n"}, top="")
+# The same as a zip, with directory entries for lib/ and LICENSES/.
+dz = os.path.join(work, "zipclean", "parts", "p-artifacts"); os.makedirs(dz, exist_ok=True)
+os.makedirs(os.path.join(work, "zipclean", "parts", "p", "p-1.0-src"), exist_ok=True)
+with zipfile.ZipFile(os.path.join(dz, "p-1.0-bin.zip"), "w") as z:
+    z.writestr("p-1.0/lib/", b""); z.writestr("p-1.0/LICENSES/", b"")
+    z.writestr("p-1.0/LICENSE", b"com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:delta:1.2\ncom.ex:eps:1.0\ncom.ex:zeta:1.0\nomega 1.0\n")
+    z.writestr("p-1.0/LICENSES/LICENSE-alpha.txt", b"MIT\n")
+    z.writestr("p-1.0/lib/p-assembly-1.0.jar", asm)
 bintar("dup", {"LICENSE": b"com.ex:alpha:1.0\n", "lib/p-assembly-1.0.jar": asm}, dup="lib/p-assembly-1.0.jar")
 bintar("own", {"LICENSE": b"Apache License\n", "lib/p-core-1.0.jar": zbytes(["org/apache/p/Core.class"])})
 # A symlink at a jar path that a regular member also uses.
@@ -118,6 +135,7 @@ run clean || { cat "$work/log-clean"; fail "clean should exit 0"; }
 has clean 'LICENSE_FILES: LICENSE'; has clean 'BUNDLED_DEPENDENCIES: 7'; has clean 'LICENSE_MATCH_BY_COORDINATE: 6'
 # The one finding left on the clean archive is the unknown group of omega.
 has clean 'UNRESOLVED_GROUP ?:omega:1.0'; has clean 'FINDINGS: 1'
+grep -q 'NONREGULAR_MEMBER\|DUPLICATE_MEMBER' "$work/log-clean" && { cat "$work/log-clean"; fail "LICENSES directory flagged"; }
 
 if run corrupt; then cat "$work/log-corrupt"; fail "unreadable shipped jar should exit 1"; fi
 has corrupt 'UNREADABLE_SHIPPED_JAR: p-1.0/lib/broken.jar'; has corrupt 'RESULT: INCOMPLETE'
@@ -127,6 +145,10 @@ grep -q 'LICENSE_ONLY com.ex:zeta' "$work/log-clean" && fail "zeta group from th
 # 1.2 must not match "1.2-RC1": with "1.20" also wrong, delta stays a mismatch.
 grep -q 'LICENSE_VERSION_DIFFERS com.ex:delta:1.2 (LICENSE: delta 1.20 (MIT))' "$work/log-bad" || { cat "$work/log-bad"; fail "delta 1.2-RC1 accepted"; }
 
+run zipclean || { cat "$work/log-zipclean"; fail "zip with directory entries should exit 0"; }
+grep -q 'NONREGULAR_MEMBER\|DUPLICATE_MEMBER' "$work/log-zipclean" && { cat "$work/log-zipclean"; fail "zip directories flagged"; }
+has zipclean 'BUNDLED_DEPENDENCIES: 6'
+
 if run dup; then cat "$work/log-dup"; fail "duplicate member should exit 1"; fi
 has dup 'DUPLICATE_MEMBER: p-1.0/lib/p-assembly-1.0.jar'
 
@@ -134,6 +156,8 @@ run own "$work/cp-own.txt" || { cat "$work/log-own"; fail "first-party-only clas
 has own 'CLASSPATH_DEPENDENCIES: 0'; has own 'CLASSPATH_FIRST_PARTY: 3'; has own 'RESULT: PASS'
 run own "$work/cp-target.txt" || { cat "$work/log-own"; fail "build-output-only classpath should be a valid audit"; }
 has own 'CLASSPATH_FIRST_PARTY: 1'; has own 'RESULT: PASS'
+run own "$work/cp-tdep.txt" || { cat "$work/log-own"; fail "tdep run"; }
+has own 'CLASSPATH_FIRST_PARTY: 0'; has own 'CLASSPATH_DEPENDENCIES: 1'
 
 if run odd; then cat "$work/log-odd"; fail "symlink at a jar path should exit 1"; fi
 has odd 'DUPLICATE_MEMBER: p-1.0/lib/p-assembly-1.0.jar'; has odd 'NONREGULAR_MEMBER: p-1.0/lib/p-assembly-1.0.jar'

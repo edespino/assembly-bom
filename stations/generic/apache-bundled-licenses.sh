@@ -26,9 +26,12 @@
 # (LICENSE_MATCH_BY_TEXT counts those, the weaker match).
 # Exit 0 after a full audit (RESULT: FINDINGS or PASS). Exit 1 when the
 # audit could not run or is incomplete: no binary archive, a classpath jar
-# missing or unreadable, an unreadable shipped jar, a duplicate member path,
+# missing or unreadable, an unreadable shipped jar, a duplicate member path
+# (a directory at a selected file path included), a link or other special
+# member at a jar or legal path,
 # no LICENSE at the archive root or top directory. A complete classpath with
-# no third-party jar is a valid audit.
+# no third-party jar is a valid audit. Jars inside the extracted source tree
+# are the project's own build output; every other jar is resolved first.
 #
 # Env: NAME, PARTS_DIR. BUNDLED_SOURCE_DIR (default the one tree under
 # $PARTS_DIR/$NAME), BUNDLED_ARTIFACT_DIRS (newline separated, default
@@ -137,12 +140,13 @@ n=$(grep -c . "$cp_file" || true)
 log "CLASSPATH_JARS: $n"
 if [[ "$n" -eq 0 ]]; then log "ERROR: empty classpath"; exit 1; fi
 
-python3 -I - "$cp_file" "${BUNDLED_OWN_GROUPS:-org.apache.$NAME}" "${bins[@]}" <<'PY'
+python3 -I - "$cp_file" "${BUNDLED_OWN_GROUPS:-org.apache.$NAME}" "$src" "${bins[@]}" <<'PY'
 import io, os, re, sys, tarfile, zipfile
 import xml.etree.ElementTree as ET
 P = "[bundled-licenses]"
 cp_file, own = sys.argv[1], sys.argv[2].split()
-bins = sys.argv[3:]
+src_root = os.path.realpath(sys.argv[3])
+bins = sys.argv[4:]
 
 def coords(path):
     parts = path.split("/")
@@ -211,8 +215,13 @@ for line in open(cp_file):
         missing += 1
         print(f"{P} MISSING_CLASSPATH_JAR: {p}")
         continue
-    if "/target/" in p:
-        # The project's own build output.
+    if os.path.realpath(p).startswith(src_root + os.sep):
+        # The project's own build output, inside the extracted source tree.
+        try:
+            zipfile.ZipFile(p).close()
+        except Exception:
+            unreadable.append(p)
+            continue
         first_party += 1
         continue
     g, a, v = coords(p)
@@ -252,7 +261,9 @@ def members(path):
                     continue
                 seen.append(n)
                 mode = (info.external_attr >> 16) & 0o170000
-                if info.is_dir() or mode not in (0, 0o100000):
+                if info.is_dir() or mode == 0o040000:
+                    continue
+                if mode not in (0, 0o100000):
                     odd.append(n)
                     continue
                 with z.open(info) as f:
@@ -264,6 +275,8 @@ def members(path):
                 if not (n.endswith(".jar") or LEGAL.match(n)):
                     continue
                 seen.append(n)
+                if m.isdir():
+                    continue
                 if not m.isfile():
                     odd.append(n)
                     continue
