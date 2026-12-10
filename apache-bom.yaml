@@ -103,18 +103,39 @@ products:
             - apache-validate-build-artifacts
             - test
 
-        # Apache Toree - Incubator project
+        # Apache Toree 0.6.0-incubating RC7. dist/dev holds apache-toree/ (src,
+        # bin), apache-toree-pip/ and toree-pip/ (one sdist each). Discover
+        # reads apache-toree/; review-release-set fetches the pip sdists.
+        # The call's key id 50D7C82AC19334EA is the fingerprint head; the
+        # long key id (fingerprint tail) is F39F187DEFB55DF1.
+        # Header checker: the project's etc/tools/check-licenses (make
+        # audit-licenses, build.yml). Build and test: make build, make test.
+        # key-policy runs in its own invocation after the signer check.
         - name: toree
           env:
             RELEASE_VERSION: "0.6.0"
-            RELEASE_CANDIDATE: "rc1"
-            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/toree/0.6.0-incubating-rc1/toree"
-            KEYS_URL: "https://dist.apache.org/repos/dist/release/incubator/toree/KEYS"
+            RELEASE_CANDIDATE: "rc7"
+            RELEASE_ROOT: "https://dist.apache.org/repos/dist/dev/incubator/toree/0.6.0-incubating-rc7"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/toree/0.6.0-incubating-rc7/apache-toree"
+            KEYS_URL: "https://downloads.apache.org/incubator/toree/KEYS"
+            SOURCE_REPO: "https://github.com/apache/incubator-toree.git"
+            SOURCE_TAG: "v0.6.0-incubating-rc7"
+            RELEASE_COMMIT: "0c170869132e167886f8159f263d772148f46ef9"
+            SIGNING_KEY_ID: "F39F187DEFB55DF1"
           steps:
+            - prepare
+            - apache-require-source-identity
             - apache-discover-and-verify-release
-            - apache-extract-discovered
+            - review-release-set
+            - verify-signatures
+            - extract-source
+            - apache-compare-to-tag
+            - apache-category-x-scan
             - apache-validate-compliance
+            - apache-rat
             - apache-review-license-compliance
+            - build
+            - test
 
         # Apache Gluten - Incubator project
         - name: gluten
