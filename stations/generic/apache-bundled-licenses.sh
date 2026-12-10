@@ -16,12 +16,17 @@
 #   BUNDLED_NOT_IN_LICENSE g:a:v     bundled, artifact id not in LICENSE
 #   LICENSE_VERSION_DIFFERS g:a:v    named in LICENSE, not with this version
 #   LICENSE_ONLY g:a:v               a g:a:v in LICENSE that no shipped jar bundles
-#   LICENSE_NOTICE_DIFFER a          same artifact, different version in NOTICE
+#   LICENSE_NOTICE_DIFFER g:a        same coordinate, different version in NOTICE
 #   SHIPPED_JAR_NOT_ON_CLASSPATH j   a shipped jar no dependency accounts for
 # Each line is a lead to read, not a verdict: a LICENSE may name a library
 # by another name, and a library relocated to a new package is not seen.
+# LICENSE entries written as group:artifact:version are matched exactly;
+# other entries by artifact id and version as whole tokens
+# (LICENSE_MATCH_BY_TEXT counts those, the weaker match).
 # Exit 0 after a full audit (RESULT: FINDINGS or PASS). Exit 1 when the
-# audit could not run: no binary archive, no classpath, no LICENSE.
+# audit could not run or is incomplete: no binary archive, no usable
+# classpath jar, an unreadable jar, no LICENSE at the archive root or top
+# directory.
 #
 # Env: NAME, PARTS_DIR. BUNDLED_SOURCE_DIR (default the one tree under
 # $PARTS_DIR/$NAME), BUNDLED_ARTIFACT_DIRS (newline separated, default
@@ -44,7 +49,11 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 
 src="${BUNDLED_SOURCE_DIR:-}"
 if [[ -z "$src" ]]; then
-  mapfile -t trees < <(find "$PARTS_DIR/$NAME" -mindepth 1 -maxdepth 1 -type d ! -name 'review-output' | sort)
+  if ! listing=$(find "$PARTS_DIR/$NAME" -mindepth 1 -maxdepth 1 -type d ! -name 'review-output'); then
+    log "ERROR: cannot list $PARTS_DIR/$NAME"
+    exit 1
+  fi
+  mapfile -t trees < <(printf '%s\n' "$listing" | grep . | sort)
   if [[ ${#trees[@]} -ne 1 ]]; then
     log "ERROR: expected one source tree under $PARTS_DIR/$NAME, found ${#trees[@]}"
     exit 1
@@ -62,7 +71,11 @@ IFS=' ' read -r -a pats <<< "${BUNDLED_BIN_PATTERNS:-*-bin.tar.gz *-bin.tgz *-bi
 bins=()
 for d in "${adirs[@]}"; do
   for p in "${pats[@]}"; do
-    while IFS= read -r -d '' f; do bins+=("$f"); done < <(find "$d" -type f -name "$p" -print0 | sort -z)
+    if ! find "$d" -type f -name "$p" -print0 > "$OUT/bin-list"; then
+      log "ERROR: cannot walk $d"
+      exit 1
+    fi
+    while IFS= read -r -d '' f; do bins+=("$f"); done < <(sort -z "$OUT/bin-list")
   done
 done
 if [[ ${#bins[@]} -eq 0 ]]; then
@@ -127,91 +140,144 @@ def coords(path):
     return ("?", m.group(1), m.group(2)) if m else ("?", fn[:-4], "?")
 
 def probe(path):
-    try:
-        with zipfile.ZipFile(path) as z:
-            names = [n for n in z.namelist() if n.endswith(".class")
-                     and not n.startswith("META-INF/") and not n.endswith("module-info.class")]
-    except Exception:
-        return []
+    with zipfile.ZipFile(path) as z:
+        names = [n for n in z.namelist() if n.endswith(".class")
+                 and not n.startswith("META-INF/") and not n.endswith("module-info.class")]
     return names[:3]
 
-deps = []
+deps, missing, unreadable = [], 0, []
 for line in open(cp_file):
     p = line.strip()
-    if not p or "/target/" in p or not os.path.isfile(p):
+    if not p or "/target/" in p:
+        continue
+    if not os.path.isfile(p):
+        missing += 1
         continue
     g, a, v = coords(p)
     if any(g == o or g.startswith(o + ".") for o in own):
         continue
-    deps.append((g, a, v, os.path.basename(p), probe(p)))
+    try:
+        pr = probe(p)
+    except Exception:
+        unreadable.append(p)
+        continue
+    deps.append((g, a, v, os.path.basename(p), pr))
+print(f"{P} CLASSPATH_DEPENDENCIES: {len(deps)}")
+print(f"{P} CLASSPATH_MISSING_FILES: {missing}")
+for p in unreadable:
+    print(f"{P} UNREADABLE_CLASSPATH_JAR: {p}")
+if not deps or unreadable:
+    print(f"{P} ERROR: no usable classpath dependencies" if not deps else f"{P} ERROR: unreadable classpath jars")
+    print(f"{P} RESULT: INCOMPLETE")
+    sys.exit(1)
+
+LEGAL = re.compile(r"^(?:[^/]+/)?(LICENSE|NOTICE)[^/]*$")
 
 def members(path):
-    """(name, bytes) for top-level LICENSE/NOTICE files and every jar, read without extracting."""
+    """(name, bytes) for root or top-directory LICENSE/NOTICE files and every regular jar member."""
     out = []
     if path.endswith(".zip"):
         with zipfile.ZipFile(path) as z:
-            for n in z.namelist():
-                if n.endswith(".jar") or re.match(r"^[^/]+/(LICENSE|NOTICE)[^/]*$", n):
+            for info in z.infolist():
+                n = info.filename
+                if not info.is_dir() and (n.endswith(".jar") or LEGAL.match(n)):
                     out.append((n, z.read(n)))
     else:
         with tarfile.open(path) as t:
             for m in t:
-                if m.isfile() and (m.name.endswith(".jar") or re.match(r"^[^/]+/(LICENSE|NOTICE)[^/]*$", m.name)):
-                    out.append((m.name, t.extractfile(m).read()))
+                if m.isfile() and (m.name.endswith(".jar") or LEGAL.match(m.name.lstrip("./"))):
+                    out.append((m.name.lstrip("./"), t.extractfile(m).read()))
     return out
 
-GAV = re.compile(r"[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:\d[A-Za-z0-9_.+-]*")
-total = 0
+def vtok(v):
+    return re.compile(r"(?<![0-9A-Za-z.])" + re.escape(v) + r"(?![0-9A-Za-z]|\.[0-9A-Za-z])")
+
+def atok(a):
+    return re.compile(r"(?<![0-9A-Za-z_.-])" + re.escape(a) + r"(?![0-9A-Za-z_-])")
+
+GAV = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+):(\d[A-Za-z0-9_.+-]*[A-Za-z0-9])")
+
+def gavs(text):
+    d = {}
+    for g, a, v in GAV.findall(text):
+        d.setdefault((g, a), set()).add(v)
+    return d
+
+total, incomplete = 0, False
 for b in bins:
     print(f"{P} ######## {os.path.basename(b)}")
-    mem = members(b)
-    lic = "\n".join(d.decode("utf-8", "replace") for n, d in mem if os.path.basename(n).startswith("LICENSE"))
-    notice = "\n".join(d.decode("utf-8", "replace") for n, d in mem if os.path.basename(n).startswith("NOTICE"))
-    lic_names = [os.path.basename(n) for n, _ in mem if os.path.basename(n).startswith("LICENSE")]
-    if not lic:
-        print(f"{P} ERROR: no top-level LICENSE in {os.path.basename(b)}")
-        sys.exit(1)
-    print(f"{P} LICENSE_FILES: {' '.join(lic_names)}")
-    jars = {os.path.basename(n): d for n, d in mem if n.endswith(".jar")}
+    try:
+        mem = members(b)
+    except Exception as e:
+        print(f"{P} ERROR: cannot read {os.path.basename(b)}: {e}")
+        incomplete = True
+        continue
+    lic_m = [(n, d) for n, d in mem if LEGAL.match(n) and os.path.basename(n).startswith("LICENSE")]
+    not_m = [(n, d) for n, d in mem if LEGAL.match(n) and os.path.basename(n).startswith("NOTICE")]
+    if not lic_m:
+        print(f"{P} ERROR: no LICENSE at the root or top directory of {os.path.basename(b)}")
+        incomplete = True
+        continue
+    lic = "\n".join(d.decode("utf-8", "replace") for _, d in lic_m)
+    notice = "\n".join(d.decode("utf-8", "replace") for _, d in not_m)
+    print(f"{P} LICENSE_FILES: {' '.join(n for n, _ in lic_m)}")
+    jars = {n: d for n, d in mem if n.endswith(".jar")}
     entries = {}
     for jn, d in jars.items():
         try:
             entries[jn] = set(zipfile.ZipFile(io.BytesIO(d)).namelist())
         except Exception:
-            entries[jn] = set()
+            print(f"{P} UNREADABLE_SHIPPED_JAR: {jn}")
+            incomplete = True
     print(f"{P} SHIPPED_JARS: {len(jars)}")
-    found, accounted, lines = [], set(), []
+    by_name = {}
+    for jn in jars:
+        by_name.setdefault(os.path.basename(jn), []).append(jn)
+    found, accounted = set(), set()
     for g, a, v, fn, pr in deps:
         inside = [jn for jn, e in entries.items() if pr and any(c in e for c in pr)]
-        if fn not in jars and not inside:
+        same = by_name.get(fn, [])
+        if not same and not inside:
             continue
-        accounted.add(fn); accounted.update(inside)
-        found.append((g, a, v))
-    found = sorted(set(found))
+        accounted.update(same); accounted.update(inside)
+        found.add((g, a, v))
+    found = sorted(found)
     print(f"{P} BUNDLED_DEPENDENCIES: {len(found)}")
+    lic_gav, not_gav = gavs(lic), gavs(notice)
+    lines, by_coord, by_text = [], 0, 0
     for g, a, v in found:
-        hits = [l for l in lic.splitlines() if a in l]
+        if (g, a) in lic_gav:
+            by_coord += 1
+            if v not in lic_gav[(g, a)]:
+                lines.append(f"LICENSE_VERSION_DIFFERS {g}:{a}:{v} (LICENSE: {','.join(sorted(lic_gav[(g, a)]))})")
+            continue
+        # Text match ignores coordinates: those name their own group.
+        hits = [l for l in GAV.sub(" ", lic).splitlines() if atok(a).search(l)]
         if not hits:
             lines.append(f"BUNDLED_NOT_IN_LICENSE {g}:{a}:{v}")
-        elif not any(v in l for l in hits):
+            continue
+        by_text += 1
+        if not any(vtok(v).search(l) for l in hits):
             lines.append(f"LICENSE_VERSION_DIFFERS {g}:{a}:{v} (LICENSE: {hits[0].strip()[:120]})")
-    bundled_a = {a for _, a, _ in found}
-    for c in sorted(set(GAV.findall(lic))):
-        if c.split(":")[1] not in bundled_a:
-            lines.append(f"LICENSE_ONLY {c}")
-    lic_v = {}
-    for c in GAV.findall(lic):
-        lic_v.setdefault(c.split(":")[1], set()).add(c.split(":")[2])
-    for c in sorted(set(GAV.findall(notice))):
-        a, v = c.split(":")[1], c.split(":")[2]
-        if a in lic_v and v not in lic_v[a]:
-            lines.append(f"LICENSE_NOTICE_DIFFER {a} NOTICE={v} LICENSE={','.join(sorted(lic_v[a]))}")
+    print(f"{P} LICENSE_MATCH_BY_COORDINATE: {by_coord}")
+    print(f"{P} LICENSE_MATCH_BY_TEXT: {by_text}")
+    bundled_ga = {(g, a) for g, a, _ in found}
+    for (g, a), vs in sorted(lic_gav.items()):
+        if (g, a) not in bundled_ga:
+            for v in sorted(vs):
+                lines.append(f"LICENSE_ONLY {g}:{a}:{v}")
+    for (g, a), vs in sorted(not_gav.items()):
+        if (g, a) in lic_gav and vs != lic_gav[(g, a)]:
+            lines.append(f"LICENSE_NOTICE_DIFFER {g}:{a} NOTICE={','.join(sorted(vs))} LICENSE={','.join(sorted(lic_gav[(g, a)]))}")
     for jn in sorted(jars):
-        if jn not in accounted and not any(o.split(".")[-1] in jn for o in own):
+        if jn not in accounted and not any(o.split(".")[-1] in os.path.basename(jn) for o in own):
             lines.append(f"SHIPPED_JAR_NOT_ON_CLASSPATH {jn}")
     for l in lines:
         print(f"{P} {l}")
     print(f"{P} FINDINGS: {len(lines)}")
     total += len(lines)
+if incomplete:
+    print(f"{P} RESULT: INCOMPLETE")
+    sys.exit(1)
 print(f"{P} RESULT: {'FINDINGS' if total else 'PASS'}")
 PY

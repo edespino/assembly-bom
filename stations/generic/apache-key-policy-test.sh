@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fail if the key policy passes a DSA, short RSA or EdDSA key, a SHA-1
-# signature digest, a bad signature, a missing data file or a wrong signer,
+# Fail if the key policy passes a DSA (1024 or 2048 bits), short RSA or
+# EdDSA key, a SHA-1 or MD5 signature digest, a bad signature, a missing data file or a wrong signer,
 # or fails a 3072-bit RSA key with a SHA-512 digest.
 set -euo pipefail
 
@@ -13,7 +13,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 gen="$work/gen"; mkdir -m 700 "$gen"
 g() { gpg --homedir "$gen" --batch --pinentry-mode loopback --passphrase '' "$@"; }
-for a in rsa3072 rsa1024 dsa1024 ed25519; do
+for a in rsa3072 rsa1024 dsa1024 dsa2048 ed25519; do
   g --quick-gen-key "t-$a" "$a" sign never >/dev/null 2>&1 || fail "cannot generate $a"
 done
 g --armor --export > "$work/KEYS"
@@ -44,6 +44,10 @@ make_case dsa dsa1024 SHA256; expect_fail dsa
 grep -q 'DSA 1024 bits.*key-policy FAIL' "$work/log-dsa" || fail "dsa line"
 make_case ed ed25519 SHA512; expect_fail ed
 grep -q 'EdDSA.*key-policy FAIL' "$work/log-ed" || fail "ed line"
+make_case dsa2048 dsa2048 SHA256; expect_fail dsa2048
+grep -q 'DSA 2048 bits.*key-policy FAIL' "$work/log-dsa2048" || fail "dsa2048 line"
+make_case md5 rsa3072 MD5 || true; expect_fail md5
+grep -q 'SIG_FAIL: \|digest MD5 .*digest-policy FAIL' "$work/log-md5" || fail "md5 line"
 make_case sha1 rsa3072 SHA1; expect_fail sha1
 grep -q 'digest SHA-1 key-policy PASS digest-policy FAIL' "$work/log-sha1" || fail "sha1 line"
 

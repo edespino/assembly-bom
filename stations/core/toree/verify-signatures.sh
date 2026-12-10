@@ -45,15 +45,20 @@ for file in "${files[@]}"; do
     fail=1; continue
   fi
   if grep -q $'\r' "$file.sha512"; then log "SHA512_CRLF: $artifact"; fi
-  set +e
-  ( cd "$dir" && sha512sum -c "$artifact.sha512" ) >/dev/null 2>&1
-  c_rc=$?
-  set -e
-  if [[ "$c_rc" -ne 0 ]]; then
-    log "ERROR: sha512sum -c failed for $artifact (exit $c_rc)"
+  # Bind the published digest to this file: hash the download itself and
+  # require the name in the checksum file, when it names one, to match.
+  read -r want_sum want_name _ < <(tr -d '\r' < "$file.sha512" | head -n 1) || true
+  want_name=${want_name#\*}
+  if [[ -n "${want_name:-}" && "$want_name" != "$artifact" ]]; then
+    log "ERROR: $artifact.sha512 names $want_name"
     fail=1; continue
   fi
-  log "SHA512_OK: $artifact (sha512sum -c)"
+  have_sum=$(sha512sum "$file" | awk '{print $1}')
+  if [[ ! "${want_sum:-}" =~ ^[0-9a-fA-F]{128}$ || "${want_sum,,}" != "$have_sum" ]]; then
+    log "ERROR: SHA-512 of $artifact does not match $artifact.sha512"
+    fail=1; continue
+  fi
+  log "SHA512_OK: $artifact"
   set +e
   status=$(gpg --batch --status-fd 1 --verify "$file.asc" "$file" 2>/dev/null)
   verify_rc=$?

@@ -94,16 +94,27 @@ for i in "${!PIP_SUBDIRS[@]}"; do
 done
 
 # Assembly jars: hash every copy so identical builds show as one digest.
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Read from regular tar members without extracting; an archive error fails.
 for a in "bin:$ARTIFACT_PATH/$BIN_ARCHIVE" "apache-toree-pip:$PIP_PATH/apache-toree-pip/${PIP_FILES[0]}" "toree-pip:$PIP_PATH/toree-pip/${PIP_FILES[1]}"; do
   label=${a%%:*} archive=${a#*:}
-  mkdir -p "$work/$label"
-  tar -xzf "$archive" -C "$work/$label" --wildcards '*.jar' 2>/dev/null || true
+  if ! jars=$(python3 -I - "$archive" <<'PY'
+import hashlib, sys, tarfile
+with tarfile.open(sys.argv[1]) as t:
+    for m in t:
+        if m.isfile() and m.name.endswith(".jar"):
+            h = hashlib.sha256()
+            f = t.extractfile(m)
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+            print(m.name.rsplit("/", 1)[-1], h.hexdigest())
+PY
+  ); then
+    log "ERROR: cannot read jars in $label archive"
+    fail=1; continue
+  fi
   while IFS= read -r j; do
-    [[ -z "$j" ]] && continue
-    log "JAR_SHA256: $label $(basename "$j") $(sha256sum "$j" | awk '{print $1}')"
-  done < <(find "$work/$label" -name '*.jar' -type f | sort)
+    [[ -n "$j" ]] && log "JAR_SHA256: $label $j"
+  done <<< "$jars"
 done
 
 [[ "$fail" -eq 0 ]] || { log "RESULT: FAIL"; exit 1; }

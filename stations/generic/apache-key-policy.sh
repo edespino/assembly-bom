@@ -66,7 +66,11 @@ digest_name() {
 
 sigs=()
 for d in "${dirs[@]}"; do
-  while IFS= read -r -d '' f; do sigs+=("$f"); done < <(find "$d" -type f -name '*.asc' -print0 | sort -z)
+  if ! find "$d" -type f -name '*.asc' -print0 > "$work/list"; then
+    log "ERROR: cannot walk $d"
+    exit 1
+  fi
+  while IFS= read -r -d '' f; do sigs+=("$f"); done < <(sort -z "$work/list")
 done
 if [[ ${#sigs[@]} -eq 0 ]]; then
   log "ERROR: no .asc files under: $(IFS=" "; echo "${dirs[*]}")"
@@ -82,9 +86,13 @@ for asc in "${sigs[@]}"; do
     log "SIG_FAIL: $rel has no data file"
     fail=1; continue
   fi
-  st=$(gpg --batch --status-fd 1 --verify "$asc" "$data" 2>/dev/null || true)
+  if st=$(gpg --batch --status-fd 1 --verify "$asc" "$data" 2>/dev/null); then grc=0; else grc=$?; fi
   if awk '$1=="[GNUPG:]" && ($2=="BADSIG" || $2=="ERRSIG" || $2=="EXPKEYSIG" || $2=="REVKEYSIG" || $2=="EXPSIG") {f=1} END {exit !f}' <<< "$st"; then
     log "SIG_FAIL: $rel ($(awk '$1=="[GNUPG:]" && ($2=="BADSIG" || $2=="ERRSIG" || $2=="EXPKEYSIG" || $2=="REVKEYSIG" || $2=="EXPSIG") {print $2; exit}' <<< "$st"))"
+    fail=1; continue
+  fi
+  if [[ "$grc" -ne 0 ]]; then
+    log "SIG_FAIL: $rel (gpg exit $grc)"
     fail=1; continue
   fi
   vs=$(awk '$1=="[GNUPG:]" && $2=="VALIDSIG"' <<< "$st")
@@ -103,6 +111,7 @@ for asc in "${sigs[@]}"; do
   IFS=' ' read -r ksize kalgo kcreated < <(awk -F: -v s="$subfpr" '
     $1=="pub" || $1=="sub" {sz=$3; al=$4; cr=$6; next}
     $1=="fpr" && $10==s {print sz, al, cr; exit}' <<< "$cols") || true
+  [[ "${ksize:-}" =~ ^[0-9]+$ ]] || ksize=""
   if [[ -z "${ksize:-}" ]]; then
     log "SIG_FAIL: $rel (signing key not in KEYS)"
     fail=1; continue

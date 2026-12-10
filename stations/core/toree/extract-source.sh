@@ -26,8 +26,9 @@ if ! listing=$(tar -tzf "$archive"); then
   echo "[toree-extract-source] ERROR: cannot list archive members"
   exit 1
 fi
-# Link members (symbolic or hard) could point outside the tree; this archive
-# has none, so any link fails the step before extraction.
+# Only regular files and directories are allowed: a link (symbolic or hard)
+# could point outside the tree, and a device or FIFO is not source. This
+# archive has none, so any other member type fails the step before extraction.
 if ! verbose=$(tar -tvzf "$archive"); then
   echo "[toree-extract-source] ERROR: cannot list archive members"
   exit 1
@@ -35,11 +36,11 @@ fi
 # Scan the whole listing without a pipe: grep 0 is a link, 1 is none, other
 # is a scan failure.
 set +e
-grep -q '^[lh]' <<< "$verbose"
+grep -q '^[^-d]' <<< "$verbose"
 link_rc=$?
 set -e
 if [[ "$link_rc" -eq 0 ]]; then
-  echo "[toree-extract-source] ERROR: archive contains link members"
+  echo "[toree-extract-source] ERROR: archive contains members other than regular files and directories"
   exit 1
 elif [[ "$link_rc" -ne 1 ]]; then
   echo "[toree-extract-source] ERROR: link scan failed (grep exit ${link_rc})"

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Fail if the bundled-library audit misses a bundled library absent from
-# LICENSE, a wrong LICENSE version, a LICENSE-only entry, a NOTICE version
-# mismatch or a stray shipped jar; flags a clean archive; or exits 0 when it
-# could not run.
+# LICENSE, a wrong version (also an adjacent one such as 1.2 against 1.20),
+# a library matched only by jar file name, a LICENSE-only entry, a NOTICE
+# version mismatch, a stray shipped jar, or a same-artifact entry of another
+# group; flags a clean archive with a root LICENSE; or exits 0 when the
+# classpath has no usable jar or a shipped jar is unreadable.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -15,56 +17,75 @@ repo="$work/m2/repository"
 python3 -I - "$repo" "$work" <<'PY'
 import io, os, sys, tarfile, zipfile
 repo, work = sys.argv[1], sys.argv[2]
-def jar(path, classes):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with zipfile.ZipFile(path, "w") as z:
+def zbytes(classes):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
         z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
         for c in classes:
             z.writestr(c, b"\xca\xfe\xba\xbe")
+    return b.getvalue()
 deps = {
   "com/ex/alpha/1.0/alpha-1.0.jar": ["com/ex/alpha/A.class"],
   "com/ex/beta/2.0/beta-2.0.jar": ["com/ex/beta/B.class"],
   "com/ex/gamma/3.0/gamma-3.0.jar": ["com/ex/gamma/G.class"],
+  "com/ex/delta/1.2/delta-1.2.jar": ["com/ex/delta/D.class"],
+  "com/ex/eps/1.0/eps-1.0.jar": ["com/ex/eps/E.class"],
   "com/ex/unused/9.0/unused-9.0.jar": ["com/ex/unused/U.class"],
   "org/apache/p/p-core/1.0/p-core-1.0.jar": ["org/apache/p/Core.class"],
 }
 with open(os.path.join(work, "cp.txt"), "w") as f:
     for rel, cl in deps.items():
-        jar(os.path.join(repo, rel), cl); f.write(os.path.join(repo, rel) + "\n")
-def bintar(case, lic, notice, extra):
+        path = os.path.join(repo, rel); os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").write(zbytes(cl)); f.write(path + "\n")
+with open(os.path.join(work, "cp-missing.txt"), "w") as f:
+    f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
+asm = zbytes(["com/ex/alpha/A.class", "com/ex/beta/B.class", "com/ex/delta/D.class", "com/ex/eps/E.class", "org/apache/p/Core.class"])
+def bintar(case, files, top="p-1.0/"):
     d = os.path.join(work, case, "parts", "p-artifacts"); os.makedirs(d, exist_ok=True)
     os.makedirs(os.path.join(work, case, "parts", "p", "p-1.0-src"), exist_ok=True)
-    asm = io.BytesIO()
-    with zipfile.ZipFile(asm, "w") as z:
-        for c in ["com/ex/alpha/A.class", "com/ex/beta/B.class", "org/apache/p/Core.class"]:
-            z.writestr(c, b"x")
-    files = {"p-1.0/LICENSE": lic.encode(), "p-1.0/NOTICE": notice.encode(),
-             "p-1.0/lib/p-assembly-1.0.jar": asm.getvalue(),
-             "p-1.0/lib/gamma-3.0.jar": open(os.path.join(repo, "com/ex/gamma/3.0/gamma-3.0.jar"), "rb").read()}
-    for n in extra:
-        b = io.BytesIO(); zipfile.ZipFile(b, "w").writestr("x/Y.class", b"y"); files["p-1.0/lib/" + n] = b.getvalue()
     with tarfile.open(os.path.join(d, "p-1.0-bin.tar.gz"), "w:gz") as t:
         for n, data in files.items():
-            ti = tarfile.TarInfo(n); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
-bintar("bad", "com.ex:alpha:1.0\ncom.ex:gamma:2.9\ncom.ex:onlyhere:1.0\n", "com.ex:alpha:1.1\n", ["stray-1.0.jar"])
-bintar("clean", "com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:gamma:3.0\n", "com.ex:alpha:1.0\n", [])
+            ti = tarfile.TarInfo(top + n); ti.size = len(data); t.addfile(ti, io.BytesIO(data))
+# gamma ships as its own jar file whose classes differ from the dependency's
+# probe: only the file name match finds it.
+gamma_other = zbytes(["shaded/G2.class"])
+bintar("bad", {
+  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:gamma:2.9\ncom.ex:onlyhere:1.0\nother.group:eps:1.0\ndelta 1.20 (MIT)\n",
+  "NOTICE": b"com.ex:alpha:1.1\n",
+  "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other, "lib/stray-1.0.jar": zbytes(["x/Y.class"]),
+  "extra/stray-1.0.jar": zbytes(["x/Z.class"])})
+bintar("clean", {
+  "LICENSE": b"com.ex:alpha:1.0\ncom.ex:beta:2.0\ncom.ex:gamma:3.0\ncom.ex:delta:1.2\ncom.ex:eps:1.0\n",
+  "NOTICE": b"com.ex:alpha:1.0\n",
+  "lib/p-assembly-1.0.jar": asm, "lib/gamma-3.0.jar": gamma_other}, top="")
+bintar("corrupt", {"LICENSE": b"com.ex:alpha:1.0\n", "lib/p-assembly-1.0.jar": asm, "lib/broken.jar": b"not a zip"})
 PY
 
-run() { NAME=p PARTS_DIR="$work/$1/parts" BUNDLED_CLASSPATH_FILE="$work/cp.txt" bash "$station" > "$work/log-$1" 2>&1; }
+run() { NAME=p PARTS_DIR="$work/$1/parts" BUNDLED_CLASSPATH_FILE="${2:-$work/cp.txt}" bash "$station" > "$work/log-$1" 2>&1; }
+has() { grep -qF -- "$2" "$work/log-$1" || { cat "$work/log-$1"; fail "$1: missing $2"; }; }
 
 run bad || { cat "$work/log-bad"; fail "bad should exit 0"; }
-for want in 'BUNDLED_NOT_IN_LICENSE com.ex:beta:2.0' 'LICENSE_VERSION_DIFFERS com.ex:gamma:3.0' \
-            'LICENSE_ONLY com.ex:onlyhere:1.0' 'LICENSE_NOTICE_DIFFER alpha NOTICE=1.1 LICENSE=1.0' \
-            'SHIPPED_JAR_NOT_ON_CLASSPATH stray-1.0.jar' 'BUNDLED_DEPENDENCIES: 3' 'RESULT: FINDINGS'; do
-  grep -qF "$want" "$work/log-bad" || { cat "$work/log-bad"; fail "missing: $want"; }
+for want in 'BUNDLED_NOT_IN_LICENSE com.ex:beta:2.0' 'LICENSE_VERSION_DIFFERS com.ex:gamma:3.0 (LICENSE: 2.9)' \
+            'LICENSE_VERSION_DIFFERS com.ex:delta:1.2' 'BUNDLED_NOT_IN_LICENSE com.ex:eps:1.0' \
+            'LICENSE_ONLY com.ex:onlyhere:1.0' 'LICENSE_ONLY other.group:eps:1.0' \
+            'LICENSE_NOTICE_DIFFER com.ex:alpha NOTICE=1.1 LICENSE=1.0' \
+            'SHIPPED_JAR_NOT_ON_CLASSPATH p-1.0/lib/stray-1.0.jar' 'SHIPPED_JAR_NOT_ON_CLASSPATH p-1.0/extra/stray-1.0.jar' \
+            'BUNDLED_DEPENDENCIES: 5' 'RESULT: FINDINGS'; do
+  has bad "$want"
 done
 grep -q 'unused\|p-core\|p-assembly' "$work/log-bad" && { cat "$work/log-bad"; fail "unused, own group or own jar flagged"; }
 
 run clean || { cat "$work/log-clean"; fail "clean should exit 0"; }
-grep -q 'RESULT: PASS' "$work/log-clean" || { cat "$work/log-clean"; fail "clean should pass"; }
+has clean 'LICENSE_FILES: LICENSE'; has clean 'BUNDLED_DEPENDENCIES: 5'; has clean 'RESULT: PASS'
+
+if run corrupt; then cat "$work/log-corrupt"; fail "unreadable shipped jar should exit 1"; fi
+has corrupt 'UNREADABLE_SHIPPED_JAR: p-1.0/lib/broken.jar'; has corrupt 'RESULT: INCOMPLETE'
+
+if run bad "$work/cp-missing.txt"; then cat "$work/log-bad"; fail "classpath of missing files should exit 1"; fi
+has bad 'CLASSPATH_MISSING_FILES: 1'; has bad 'RESULT: INCOMPLETE'
 
 rm "$work/clean/parts/p-artifacts/p-1.0-bin.tar.gz"
 if run clean; then cat "$work/log-clean"; fail "no binary archive should exit 1"; fi
-grep -q 'no binary archive' "$work/log-clean" || fail "no-binary line"
+has clean 'no binary archive'
 
 echo "apache-bundled-licenses-test: PASS"
