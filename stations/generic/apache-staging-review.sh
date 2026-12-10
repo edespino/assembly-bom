@@ -2,7 +2,8 @@
 # Review the Maven staging repository a vote links (STAGING_URL).
 #
 # Walks the repository listing under STAGING_URL. For every artifact (any
-# file that is not a sidecar and not maven-metadata*.xml) it records which
+# file that is not a sidecar, maven-metadata*.xml or archetype-catalog.xml,
+# which the repository writes itself and does not sign) it records which
 # sidecars exist (.asc .md5 .sha1 .sha256 .sha512), verifies each checksum
 # file present, and verifies the .asc against KEYS in a fresh keyring with
 # the same key and digest policy as apache-key-policy: RSA of at least 2048
@@ -114,8 +115,12 @@ def verify_sig(path, asc):
 
 files = walk()
 fset = set(files)
-arts = [u for u in files if not u.endswith(SIDE) and not u.rsplit("/", 1)[-1].startswith("maven-metadata")]
-meta = [u for u in files if u.rsplit("/", 1)[-1].startswith("maven-metadata") and not u.endswith(SIDE)]
+def is_meta(u):
+    n = u.rsplit("/", 1)[-1]
+    return n.startswith("maven-metadata") or n == "archetype-catalog.xml"
+
+arts = [u for u in files if not u.endswith(SIDE) and not is_meta(u)]
+meta = [u for u in files if not u.endswith(SIDE) and is_meta(u)]
 count = {s: sum(1 for u in files if u.endswith(s)) for s in SIDE}
 print(f"{P} STAGING_URL: {base}")
 print(f"{P} STAGING_ARTIFACTS: {len(arts)}")

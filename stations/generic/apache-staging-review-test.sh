@@ -13,8 +13,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 gen="$work/gen"; mkdir -m 700 "$gen"
 g() { gpg --homedir "$gen" --batch --pinentry-mode loopback --passphrase '' "$@"; }
-g --quick-gen-key "t-rsa <t-rsa@example.invalid>" rsa3072 sign never >/dev/null 2>&1
-g --quick-gen-key "t-dsa <t-dsa@example.invalid>" dsa1024 sign never >/dev/null 2>&1
+g --quick-gen-key "t-rsa" rsa3072 sign never >/dev/null 2>&1
+g --quick-gen-key "t-dsa" dsa1024 sign never >/dev/null 2>&1
 g --armor --export > "$work/KEYS"
 
 root="$work/www"
@@ -36,6 +36,7 @@ add() {
   done
 }
 add good rsa sha512
+echo "<archetype-catalog/>" > "$root/good/archetype-catalog.xml"
 add nexus rsa md5 sha1
 add mismatch rsa sha512; echo 0000 > "$root/mismatch/org/apache/p/p-core/1.0/p-core-1.0.jar.sha512"
 add noasc rsa sha512; rm "$root/noasc/org/apache/p/p-core/1.0/p-core-1.0.pom.asc"
@@ -54,8 +55,9 @@ expect_pass() { run "$@" || { cat "$work/log-$1"; fail "$1 should pass"; }; }
 expect_fail() { if run "$@"; then cat "$work/log-$1"; fail "$1 should fail"; fi; }
 
 expect_pass good
-grep -q 'CHECKSUM_POLICY: PASS' "$work/log-good" || fail "good checksum policy"
+grep -q 'NO_SHA256_OR_SHA512: 1' "$work/log-good" || fail "unsigned catalog without checksum not listed"
 grep -q 'STAGING_ARTIFACTS: 2' "$work/log-good" || fail "good artifact count"
+grep -q 'STAGING_METADATA_FILES: 2' "$work/log-good" || fail "good metadata count"
 grep -q 'STAGING_SIGNER: .* RSA 3072 bits key-policy PASS' "$work/log-good" || fail "good signer"
 
 expect_pass nexus

@@ -14,7 +14,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 gen="$work/gen"; mkdir -m 700 "$gen"
 g() { gpg --homedir "$gen" --batch --pinentry-mode loopback --passphrase '' "$@"; }
 for a in rsa3072 rsa1024 dsa1024 ed25519; do
-  g --quick-gen-key "t-$a <t-$a@example.invalid>" "$a" sign never >/dev/null 2>&1 || fail "cannot generate $a"
+  g --quick-gen-key "t-$a" "$a" sign never >/dev/null 2>&1 || fail "cannot generate $a"
 done
 g --armor --export > "$work/KEYS"
 fpr() { gpg --homedir "$gen" --with-colons --list-keys "t-$1" | awk -F: '$1=="fpr" {print $10; exit}'; }
