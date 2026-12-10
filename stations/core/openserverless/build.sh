@@ -4,6 +4,8 @@
 # Do not run the Ubuntu wrapper: this host is Rocky, and the README says
 # that script is for Ubuntu 22+ or Debian 11+.
 set -euo pipefail
+# The tool log is readable by the login user only.
+umask 077
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then
@@ -49,7 +51,7 @@ sudo systemctl is-active docker
 log="$PARTS_DIR/review-output/$NAME/task-build.log"
 mkdir -p "$(dirname "$log")"
 echo "[openserverless-build] task: $(task --version)"
-echo "[openserverless-build] tree: $tree"
+echo "[openserverless-build] tree: $(basename "$tree")"
 set +e
 # Email addresses are replaced before the console and the log see them.
 (cd "$tree" && task build) 2>&1 | sed -u -E 's/[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}/<address>/g' | tee "$log"

@@ -5,6 +5,8 @@
 # RELEASE_COMMIT. Fail if the config is missing. Do not skip the check.
 # This is not a RAT scan.
 set -euo pipefail
+# The tool log is readable by the login user only.
+umask 077
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then

@@ -8,6 +8,8 @@
 # generic counts of unexpected archive files and links equal the files
 # (outside the generic allowlist) and links under those gitlink paths.
 set -euo pipefail
+# Logs and manifests this step writes are readable by the login user only.
+umask 077
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then
@@ -193,7 +195,9 @@ for path in "${!link_sha[@]}"; do
     if [[ "$rec" == l\ * ]]; then
       links_under=$((links_under + 1))
       rel=${rec#l }
-      if [[ -L "$dest/$rel" && "$(readlink "$tree/$path/$rel")" == "$(readlink "$dest/$rel")" ]]; then
+      # Whole readlink output, bytes and trailing newlines included, in files.
+      if [[ -L "$dest/$rel" ]] && readlink -- "$tree/$path/$rel" > "$work/la" \
+        && readlink -- "$dest/$rel" > "$work/lp" && cmp -s "$work/la" "$work/lp"; then
         checked=$((checked + 1))
       else
         echo "$P ERROR: link target differs from pinned submodule: $path/$rel"

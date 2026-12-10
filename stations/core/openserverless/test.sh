@@ -2,6 +2,8 @@
 # Documented test from README.md at the vote tag: task test.
 # Taskfile.yml runs testing/tests/all.sh with TEST_TYPE kind.
 set -euo pipefail
+# The tool log is readable by the login user only.
+umask 077
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then
@@ -43,7 +45,7 @@ sudo systemctl is-active docker
 log="$PARTS_DIR/review-output/$NAME/task-test.log"
 mkdir -p "$(dirname "$log")"
 echo "[openserverless-test] kind: $(kind version)"
-echo "[openserverless-test] tree: $tree"
+echo "[openserverless-test] tree: $(basename "$tree")"
 set +e
 # Email addresses are replaced before the console and the log see them.
 (cd "$tree" && task test) 2>&1 | sed -u -E 's/[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}/<address>/g' | tee "$log"
