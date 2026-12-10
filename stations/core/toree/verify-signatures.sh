@@ -4,7 +4,7 @@
 # sha512sum -c run the way a downloader runs it, then gpg --status-fd with a
 # fresh keyring from KEYS_URL. Requires exactly one VALIDSIG whose primary
 # fingerprint is a primary key in KEYS and ends in SIGNING_KEY_ID. Prints
-# only the 16-character tail. Key algorithm and digest policy is key-policy.
+# only the 16-character tail. Key algorithm and digest policy is stations/generic/apache-key-policy.sh.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 source "$HERE/common.sh"

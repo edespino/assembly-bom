@@ -110,7 +110,9 @@ products:
         # long key id (fingerprint tail) is F39F187DEFB55DF1.
         # Header checker: the project's etc/tools/check-licenses (make
         # audit-licenses, build.yml). Build and test: make build, make test.
-        # key-policy runs in its own invocation after the signer check.
+        # apache-key-policy and apache-staging-review exit 1 on this
+        # candidate's DSA 1024 key; they run last so the review steps run.
+        # Run each with -s to see both.
         - name: toree
           env:
             RELEASE_VERSION: "0.6.0"
@@ -122,6 +124,11 @@ products:
             SOURCE_TAG: "v0.6.0-incubating-rc7"
             RELEASE_COMMIT: "0c170869132e167886f8159f263d772148f46ef9"
             SIGNING_KEY_ID: "F39F187DEFB55DF1"
+            STAGING_URL: "https://repository.apache.org/content/repositories/orgapachetoree-1026"
+            BUNDLED_PRE_CMD: "make dist/toree-legal"
+            BUNDLED_SBT_TASK: "export root/Runtime/fullClasspath;export sparkMonitorPlugin/Runtime/fullClasspath"
+            BUNDLED_PATH: "$HOME/opt/sbt-1.9.3/bin"
+            BUNDLED_JAVA_HOME: "/usr/lib/jvm/java-11-openjdk"
           steps:
             - prepare
             - apache-require-source-identity
@@ -136,6 +143,9 @@ products:
             - apache-review-license-compliance
             - build
             - test
+            - apache-bundled-licenses
+            - apache-staging-review
+            - apache-key-policy
 
         # Apache Gluten - Incubator project
         - name: gluten

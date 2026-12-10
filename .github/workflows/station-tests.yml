@@ -1,0 +1,19 @@
+name: station-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generic station tests
+        run: |
+          set -e
+          for t in stations/generic/*-test.sh; do
+            echo "== $t"
+            bash "$t"
+          done
