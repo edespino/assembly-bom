@@ -58,7 +58,18 @@ with open(os.path.join(work, "cp-mixed.txt"), "w") as f:
 # First party: a repository jar, a build-output jar, and a jar whose group
 # (org.apache.p) is known only from its cached .pom.
 tgt = os.path.join(work, "own/parts/p/p-1.0-src/core/target/p-core-1.0.jar")
-os.makedirs(os.path.dirname(tgt), exist_ok=True); open(tgt, "wb").write(zbytes(["org/apache/p/T.class"]))
+os.makedirs(os.path.dirname(tgt), exist_ok=True)
+with zipfile.ZipFile(tgt, "w") as z:
+    z.writestr("org/apache/p/T.class", b"x")
+    z.writestr("META-INF/maven/org.apache.p/p-core/pom.properties", "groupId=org.apache.p\nartifactId=p-core\nversion=1.0\n")
+# A third-party jar copied into target/dependency, with no Maven metadata.
+copied = os.path.join(work, "own/parts/p/p-1.0-src/core/target/dependency/copied-2.0.jar")
+os.makedirs(os.path.dirname(copied), exist_ok=True); open(copied, "wb").write(zbytes(["com/copied/C.class"]))
+with open(os.path.join(work, "cp-copied.txt"), "w") as f:
+    f.write(copied + "\n")
+# A relative classpath entry, resolved against the source tree.
+rel = os.path.join(work, "own/parts/p/p-1.0-src/lib/rel-3.0.jar")
+os.makedirs(os.path.dirname(rel), exist_ok=True); open(rel, "wb").write(zbytes(["com/rel/R.class"]))
 ext = os.path.join(work, "cache/coursier/v1/https/repo.example.org/x/org/apache/p/p-ext/1.0/p-ext-1.0.jar")
 os.makedirs(os.path.dirname(ext), exist_ok=True); open(ext, "wb").write(zbytes(["org/apache/p/X.class"]))
 open(ext[:-4] + ".pom", "w").write("<project><groupId>org.apache.p</groupId><artifactId>p-ext</artifactId></project>")
@@ -80,7 +91,7 @@ with open(os.path.join(work, "cp-intree.txt"), "w") as f:
 open(os.path.join(work, "own/parts/p/p-1.0-src/build.sbt"), "w").write("// stub\n")
 os.makedirs(os.path.join(work, "bin"), exist_ok=True)
 stub = os.path.join(work, "bin", "sbt")
-open(stub, "w").write("#!/usr/bin/env bash\necho \"[info] Fetching artifacts of p.jar\"\necho \"%s:/nonexistent/classes\"\n" % tgt)
+open(stub, "w").write("#!/usr/bin/env bash\necho \"[info] Fetching artifacts of p.jar\"\necho \"%s:/nonexistent/classes:lib/rel-3.0.jar\"\n" % tgt)
 os.chmod(stub, 0o755)
 with open(os.path.join(work, "cp-missing.txt"), "w") as f:
     f.write(os.path.join(repo, "com/ex/none/1.0/none-1.0.jar") + "\n")
@@ -118,6 +129,9 @@ with zipfile.ZipFile(os.path.join(dz, "p-1.0-bin.zip"), "w") as z:
 bintar("dup", {"LICENSE": b"com.ex:alpha:1.0\n", "lib/p-assembly-1.0.jar": asm}, dup="lib/p-assembly-1.0.jar")
 bintar("own", {"LICENSE": b"Apache License\n", "lib/p-core-1.0.jar": zbytes(["org/apache/p/Core.class"])})
 bintar("intree", {"LICENSE": b"Apache License\n", "lib/p-assembly-1.0.jar": zbytes(["com/ex/intree/I.class"])})
+bintar("copied", {"LICENSE": b"Apache License\n", "lib/p-assembly-1.0.jar": zbytes(["com/copied/C.class"])})
+os.makedirs(os.path.join(work, "copied/parts/p"), exist_ok=True)
+bintar("relcp", {"LICENSE": b"Apache License\n", "lib/p-assembly-1.0.jar": zbytes(["com/rel/R.class", "org/apache/p/T.class"])})
 os.makedirs(os.path.join(work, "intree/parts/p"), exist_ok=True)
 # A symlink at a jar path that a regular member also uses.
 d = os.path.join(work, "odd", "parts", "p-artifacts"); os.makedirs(d, exist_ok=True)
@@ -177,11 +191,19 @@ NAME=p PARTS_DIR="$work/intree/parts" BUNDLED_SOURCE_DIR="$work/own/parts/p/p-1.
   bash "$station" > "$work/log-intree" 2>&1 || { cat "$work/log-intree"; fail "intree run"; }
 has intree 'CLASSPATH_FIRST_PARTY: 0'; has intree 'BUNDLED_NOT_IN_LICENSE com.ex:intree:1.0'
 
-# Relative BUNDLED_SOURCE_DIR through the sbt branch: the build-output jar
-# stays first party after the station changes into the tree.
-(cd "$work/own/parts" && NAME=p PARTS_DIR="$work/own/parts" BUNDLED_SOURCE_DIR=p/p-1.0-src BUNDLED_PATH="$work/bin" \
+# A copied third-party jar with no metadata in target/: audited, not first party.
+NAME=p PARTS_DIR="$work/copied/parts" BUNDLED_SOURCE_DIR="$work/own/parts/p/p-1.0-src" BUNDLED_CLASSPATH_FILE="$work/cp-copied.txt" \
+  bash "$station" > "$work/log-copied" 2>&1 || { cat "$work/log-copied"; fail "copied run"; }
+has copied 'CLASSPATH_FIRST_PARTY: 0'; has copied 'UNRESOLVED_GROUP ?:copied:2.0'; has copied 'BUNDLED_NOT_IN_LICENSE ?:copied:2.0'
+
+# Relative BUNDLED_SOURCE_DIR through the sbt branch, with a log line and a
+# relative classpath entry: the project jar (pom.properties) is first party,
+# the relative jar is resolved against the tree and audited.
+(cd "$work/relcp/parts" && rm -rf p/p-1.0-src && ln -s "$work/own/parts/p/p-1.0-src" p/p-1.0-src && \
+  NAME=p PARTS_DIR="$work/relcp/parts" BUNDLED_SOURCE_DIR=p/p-1.0-src BUNDLED_PATH="$work/bin" \
   bash "$station") > "$work/log-rel" 2>&1 || { cat "$work/log-rel"; fail "relative source dir run"; }
-has rel 'CLASSPATH_SOURCE: sbt'; has rel 'CLASSPATH_FIRST_PARTY: 1'; has rel 'RESULT: PASS'
+has rel 'CLASSPATH_SOURCE: sbt'; has rel 'CLASSPATH_JARS: 2'; has rel 'CLASSPATH_FIRST_PARTY: 1'
+has rel 'UNRESOLVED_GROUP ?:rel:3.0'; has rel 'BUNDLED_NOT_IN_LICENSE ?:rel:3.0'
 
 if run odd; then cat "$work/log-odd"; fail "symlink at a jar path should exit 1"; fi
 has odd 'DUPLICATE_MEMBER: p-1.0/lib/p-assembly-1.0.jar'; has odd 'NONREGULAR_MEMBER: p-1.0/lib/p-assembly-1.0.jar'

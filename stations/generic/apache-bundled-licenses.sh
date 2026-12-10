@@ -30,9 +30,9 @@
 # (a directory at a selected file path included), a link or other special
 # member at a jar or legal path,
 # no LICENSE at the archive root or top directory. A complete classpath with
-# no third-party jar is a valid audit. Coordinates come first (repository
-# path, pom.properties, cached .pom); a jar with none, in a target directory
-# of the extracted source tree, is the project's own build output.
+# no third-party jar is a valid audit. A jar is first party only when its
+# coordinates (repository path, pom.properties, cached .pom) name a group in
+# BUNDLED_OWN_GROUPS; a jar with no coordinates is audited as UNRESOLVED.
 #
 # Env: NAME, PARTS_DIR. BUNDLED_SOURCE_DIR (default the one tree under
 # $PARTS_DIR/$NAME), BUNDLED_ARTIFACT_DIRS (newline separated, default
@@ -97,14 +97,22 @@ if [[ -n "${BUNDLED_PATH:-}" ]]; then export PATH="${BUNDLED_PATH//\$HOME/$HOME}
 if [[ -n "${BUNDLED_JAVA_HOME:-}" ]]; then export JAVA_HOME="$BUNDLED_JAVA_HOME" PATH="$BUNDLED_JAVA_HOME/bin:$PATH"; fi
 
 cp_file="$OUT/classpath.txt"
-# jarlines <file>: the absolute .jar paths in a colon-separated classpath dump, sorted
-# and unique, into $cp_file. grep exit 1 (no match) is an empty list; any
-# other failure stops the step.
+# jarlines <file> <sbt|plain>: the .jar entries of a colon-separated
+# classpath dump, sorted and unique, into $cp_file. In sbt output, lines
+# that start with "[" are log lines; every other line is a classpath record.
+# A relative entry is resolved against the source tree, where the build ran.
+# grep exit 1 (no match) is an empty list; any other failure stops the step.
 jarlines() {
-  tr ':' '\n' < "$1" > "$OUT/cp-split" || { log "ERROR: cannot split $1"; exit 1; }
   local rc=0
-  grep -E '^/.*\.jar$' "$OUT/cp-split" > "$OUT/cp-jars" || rc=$?
-  if [[ "$rc" -gt 1 ]]; then log "ERROR: grep failed on $1"; exit 1; fi
+  if [[ "$2" == sbt ]]; then
+    grep -v '^\[' "$1" > "$OUT/cp-records" || rc=$?
+  else
+    cp "$1" "$OUT/cp-records" || rc=2
+  fi
+  if [[ "$rc" -gt 1 ]]; then log "ERROR: cannot read $1"; exit 1; fi
+  tr ':' '\n' < "$OUT/cp-records" > "$OUT/cp-split" || { log "ERROR: cannot split $1"; exit 1; }
+  awk -v base="$src" 'NF { p = $0; if (p !~ /^\//) p = base "/" p; if (p ~ /\.jar$/) print p }' \
+    "$OUT/cp-split" > "$OUT/cp-jars" || { log "ERROR: cannot filter $1"; exit 1; }
   sort -u "$OUT/cp-jars" > "$cp_file" || { log "ERROR: sort failed"; exit 1; }
 }
 if [[ -n "${BUNDLED_CLASSPATH_FILE:-}" ]]; then
@@ -120,7 +128,7 @@ else
     log "CLASSPATH_SOURCE: sbt $task"
     IFS=';' read -r -a tasks <<< "$task"
     sbt -batch -no-colors "${tasks[@]}" > "$OUT/sbt-export.log" 2>&1 || { log "ERROR: sbt export failed (see $OUT/sbt-export.log)"; exit 1; }
-    jarlines "$OUT/sbt-export.log"
+    jarlines "$OUT/sbt-export.log" sbt
   elif [[ -f pom.xml ]]; then
     mvn_cmd=mvn; [[ -x ./mvnw ]] && mvn_cmd=./mvnw
     log "CLASSPATH_SOURCE: $mvn_cmd package dependency:build-classpath (runtime)"
@@ -135,7 +143,7 @@ else
       cat "$f" >> "$OUT/mvn-cp-raw" || { log "ERROR: cannot read $f"; exit 1; }
       echo >> "$OUT/mvn-cp-raw"
     done < "$OUT/mvn-cp-files"
-    jarlines "$OUT/mvn-cp-raw"
+    jarlines "$OUT/mvn-cp-raw" plain
   else
     log "ERROR: no build.sbt or pom.xml in $src; set BUNDLED_CLASSPATH_FILE"
     exit 1
@@ -231,12 +239,6 @@ for line in open(cp_file):
     if g == "?":
         g = pom_group(p) or "?"
     if any(g == o or g.startswith(o + ".") for o in own):
-        first_party += 1
-        continue
-    # No coordinates from the path or metadata: a jar in a target directory
-    # of the extracted source tree is the project's own build output.
-    rp = os.path.realpath(p)
-    if g == "?" and rp.startswith(src_root + os.sep) and "/target/" in rp[len(src_root):]:
         first_party += 1
         continue
     deps.append((g, a, v, os.path.basename(p), pr))
