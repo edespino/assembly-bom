@@ -6,12 +6,23 @@ set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then
-  echo "[openserverless-verify-signatures] ERROR: this step is openserverless-only (NAME=${NAME})" >&2
+  echo "[openserverless-verify-signatures] ERROR: this step is openserverless-only" >&2
   exit 1
 fi
 
 PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
+# Discovery and extraction honour ARTIFACTS_DIR; this step reads only the
+# default, so an override is refused rather than read from another place.
+if [[ -n "${ARTIFACTS_DIR:-}" && "$ARTIFACTS_DIR" != "${NAME}-artifacts" ]]; then
+  echo "[openserverless-verify-signatures] ERROR: ARTIFACTS_DIR override is not supported"
+  exit 1
+fi
 ARTIFACT_PATH="$PARTS_DIR/${NAME}-artifacts"
+if [[ -L "$ARTIFACT_PATH" || ! -d "$ARTIFACT_PATH" ]]; then
+  echo "[openserverless-verify-signatures] ERROR: artifact directory is missing or a link"
+  exit 1
+fi
+ART_REAL=$(cd "$ARTIFACT_PATH" && pwd -P)
 SIGNING_KEY_ID="${SIGNING_KEY_ID:?Missing SIGNING_KEY_ID}"
 KEYS_URL="${KEYS_URL:?Missing KEYS_URL}"
 RELEASE_URL="${RELEASE_URL:?Missing RELEASE_URL}"
@@ -38,15 +49,20 @@ if [[ ! "$want" =~ ^[0-9A-F]{8}$ && ! "$want" =~ ^[0-9A-F]{16}$ ]]; then
   exit 1
 fi
 
+# Each command is checked: this runs inside verify_one, which is called in
+# an OR list where errexit does not apply.
 digest_of() {
   local file=$1 raw
-  raw=$(tr -d '\r' < "$file")
+  raw=$(tr -d '\r' < "$file") || return 1
   if [[ "$raw" == *:* ]]; then
     raw=${raw##*:}
+  elif [[ "$raw" == *=* ]]; then
+    raw=${raw##*=}
   else
-    raw=$(awk 'NF { print $1; exit }' "$file")
+    raw=$(awk 'NF && !n++ { print $1 }' "$file") || return 1
   fi
-  printf '%s' "$raw" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
+  raw=${raw//[[:space:]]/}
+  printf '%s' "$raw" | tr '[:upper:]' '[:lower:]'
 }
 
 work=$(mktemp -d)
@@ -59,9 +75,12 @@ if ! gpg --batch --import "$work/KEYS" >/dev/null 2>&1; then
   exit 1
 fi
 
-# A regular file, not a link, inside ARTIFACT_PATH.
+# A regular file, not a link, directly inside the real artifact directory.
 regular() {
-  [[ -f "$1" && ! -L "$1" && -r "$1" ]]
+  local dir
+  [[ -f "$1" && ! -L "$1" && -r "$1" ]] || return 1
+  dir=$(cd "$(dirname "$1")" && pwd -P) || return 1
+  [[ "$dir" == "$ART_REAL" ]]
 }
 
 verify_one() {
@@ -72,8 +91,15 @@ verify_one() {
     echo "[openserverless-verify-signatures] ERROR: missing artifact, .asc, or .sha512 for $label"
     return 1
   fi
-  expected=$(digest_of "$sha")
-  actual=$(sha512sum "$file" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+  if ! expected=$(digest_of "$sha"); then
+    echo "$P ERROR: cannot read the .sha512 for $label"
+    return 1
+  fi
+  if ! actual=$(sha512sum "$file"); then
+    echo "$P ERROR: sha512sum failed for $label"
+    return 1
+  fi
+  actual=${actual%% *}
   if [[ -z "$expected" || "$expected" != "$actual" ]]; then
     echo "[openserverless-verify-signatures] ERROR: SHA-512 mismatch for $label"
     return 1
@@ -130,12 +156,16 @@ mapfile -t artifacts <<< "$src_list"
 if [[ -n "$bin_list" ]]; then
   mapfile -t -O "${#artifacts[@]}" artifacts <<< "$bin_list"
 fi
+# Plain names of safe characters only (they are printed), each carrying
+# RELEASE_VERSION as its own token: "-0.9.0-" or "-0.9.0." not "-0.9.01".
+ver_re=${RELEASE_VERSION//./\\.}
 for a in "${artifacts[@]}"; do
-  case "$a" in
-    */*|..|.*) echo "$P ERROR: artifact name is not a plain file name"; exit 1 ;;
-  esac
-  if [[ "$a" != *"${RELEASE_VERSION}"* ]]; then
-    echo "$P ERROR: artifact name does not carry ${RELEASE_VERSION}: $a"
+  if [[ ! "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+    echo "$P ERROR: artifact name is not a plain file name"
+    exit 1
+  fi
+  if [[ ! "$a" =~ [-_]${ver_re}([-_]|\.[A-Za-z]) ]]; then
+    echo "$P ERROR: artifact name does not carry version ${RELEASE_VERSION}: $a"
     exit 1
   fi
 done

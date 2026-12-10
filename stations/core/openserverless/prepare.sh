@@ -5,7 +5,7 @@ set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then
-  echo "[openserverless-prepare] ERROR: this step is openserverless-only (NAME=${NAME})" >&2
+  echo "[openserverless-prepare] ERROR: this step is openserverless-only" >&2
   exit 1
 fi
 

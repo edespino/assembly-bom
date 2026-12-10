@@ -4,8 +4,9 @@
 # because a parent clone does not expand gitlinks. This step accepts a
 # generic FAIL only when every other generic count is zero, the clone is
 # RELEASE_COMMIT, each gitlink path in the archive holds exactly the files,
-# links and bytes of its pinned submodule commit, and the generic count of
-# unexpected archive files equals the files under those gitlink paths.
+# links, link targets and bytes of its pinned submodule commit, and the
+# generic counts of unexpected archive files and links equal the files
+# (outside the generic allowlist) and links under those gitlink paths.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
@@ -37,9 +38,17 @@ fi
 
 # One summary value from the generic log; a missing or repeated line fails.
 count_of() {
-  local key=$1 vals
-  vals=$(grep -E "^\[compare-to-tag\] ${key}: [0-9]+$" "$glog" | sed -E 's/.*: //') || true
-  if [[ -z "$vals" || "$vals" == *$'\n'* ]]; then
+  local key=$1 lines rc vals
+  set +e
+  lines=$(grep -E "^\[compare-to-tag\] ${key}: [0-9]+$" "$glog")
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    echo "$P ERROR: generic summary ${key} missing (grep exit ${rc})" >&2
+    return 1
+  fi
+  vals=${lines##*: }
+  if [[ "$lines" == *$'\n'* || ! "$vals" =~ ^[0-9]+$ ]]; then
     echo "$P ERROR: generic summary ${key} missing or repeated" >&2
     return 1
   fi
@@ -51,7 +60,7 @@ if [[ "$generic_rc" -ne 0 ]]; then
     echo "$P ERROR: generic compare did not finish (exit ${generic_rc})"
     exit 1
   fi
-  for key in APPLEDOUBLE_COUNT DS_STORE_COUNT CONTENT_DIFF_COUNT LINK_UNEXPECTED; do
+  for key in APPLEDOUBLE_COUNT DS_STORE_COUNT CONTENT_DIFF_COUNT; do
     v=$(count_of "$key") || exit 1
     if [[ "$v" != "0" ]]; then
       echo "$P ERROR: generic ${key} is ${v}. Not a submodule-only difference."
@@ -59,9 +68,11 @@ if [[ "$generic_rc" -ne 0 ]]; then
     fi
   done
   unexpected=$(count_of ONLY_ARCHIVE_UNEXPECTED) || exit 1
-  echo "$P generic FAIL: ${unexpected} archive-only files; checking them against the gitlinks"
+  link_unexpected=$(count_of LINK_UNEXPECTED) || exit 1
+  echo "$P generic FAIL: ${unexpected} archive-only files, ${link_unexpected} archive-only links; checking them against the gitlinks"
 else
   unexpected=0
+  link_unexpected=0
   echo "$P generic compare passed; checking the gitlinks"
 fi
 
@@ -125,13 +136,14 @@ for n in "${!name_path[@]}"; do
   link_url["${name_path[$n]}"]=${name_url[$n]:-}
 done
 
-# Type-aware, NUL-delimited manifest: "f <path>", "l <path> -> <target>",
-# or "x <path>" for any other non-directory entry.
+# Type-aware, NUL-delimited manifest: "f <path>", "l <path>", or "x <path>"
+# for any other non-directory entry. Link targets are compared one by one
+# with readlink, so no delimiter is needed inside a record.
 manifest() {
   local base=$1 dest=$2
   (cd "$base" && find . -name .git -prune -o \
     \( -type f -printf 'f %P\0' \) -o \
-    \( -type l -printf 'l %P -> %l\0' \) -o \
+    \( -type l -printf 'l %P\0' \) -o \
     \( ! -type d -printf 'x %P\0' \)) > "$dest.raw"
   sort -z "$dest.raw" > "$dest"
 }
@@ -139,6 +151,7 @@ manifest() {
 fail=0
 checked=0
 under_links=0
+links_under=0
 for path in "${!link_sha[@]}"; do
   sha=${link_sha[$path]}
   url=${link_url[$path]:-}
@@ -177,9 +190,23 @@ for path in "${!link_sha[@]}"; do
     fail=1
   fi
   while IFS= read -r -d '' rec; do
+    if [[ "$rec" == l\ * ]]; then
+      links_under=$((links_under + 1))
+      rel=${rec#l }
+      if [[ -L "$dest/$rel" && "$(readlink "$tree/$path/$rel")" == "$(readlink "$dest/$rel")" ]]; then
+        checked=$((checked + 1))
+      else
+        echo "$P ERROR: link target differs from pinned submodule: $path/$rel"
+        fail=1
+      fi
+      continue
+    fi
     [[ "$rec" == f\ * ]] || continue
-    under_links=$((under_links + 1))
     rel=${rec#f }
+    case "${rel##*/}" in
+      DISCLAIMER|DEPENDENCIES) ;;
+      *) under_links=$((under_links + 1)) ;;
+    esac
     if ! cmp -s "$tree/$path/$rel" "$dest/$rel"; then
       echo "$P ERROR: content differs from pinned submodule: $path/$rel"
       fail=1
@@ -191,8 +218,13 @@ done
 
 # The generic count of unexpected archive files must be exactly the files
 # under the gitlink paths: none elsewhere in the archive.
+# The generic allowlist (DISCLAIMER, DEPENDENCIES) is left out of both.
 if [[ "$unexpected" -ne "$under_links" ]]; then
   echo "$P ERROR: generic ONLY_ARCHIVE_UNEXPECTED is ${unexpected}, files under gitlinks are ${under_links}"
+  fail=1
+fi
+if [[ "$link_unexpected" -ne "$links_under" ]]; then
+  echo "$P ERROR: generic LINK_UNEXPECTED is ${link_unexpected}, links under gitlinks are ${links_under}"
   fail=1
 fi
 

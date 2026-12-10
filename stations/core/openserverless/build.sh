@@ -7,7 +7,7 @@ set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
 if [[ "$NAME" != "openserverless" ]]; then
-  echo "[openserverless-build] ERROR: this step is openserverless-only (NAME=${NAME})" >&2
+  echo "[openserverless-build] ERROR: this step is openserverless-only" >&2
   exit 1
 fi
 
@@ -51,11 +51,12 @@ mkdir -p "$(dirname "$log")"
 echo "[openserverless-build] task: $(task --version)"
 echo "[openserverless-build] tree: $tree"
 set +e
-(cd "$tree" && task build) 2>&1 | tee "$log"
+# Email addresses are replaced before the console and the log see them.
+(cd "$tree" && task build) 2>&1 | sed -u -E 's/[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}/<address>/g' | tee "$log"
 st=("${PIPESTATUS[@]}")
 set -e
 build_rc=${st[0]}
-if [[ "${st[1]}" -ne 0 ]]; then
+if [[ "${st[1]}" -ne 0 || "${st[2]}" -ne 0 ]]; then
   echo "[openserverless-build] ERROR: could not write $log"
   exit 1
 fi
