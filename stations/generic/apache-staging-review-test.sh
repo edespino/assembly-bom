@@ -43,6 +43,7 @@ add() {
 J=org/apache/p/p-core/1.0/p-core-1.0.jar
 add good rsa sha512; echo "<archetype-catalog/>" > "$root/good/archetype-catalog.xml"
 echo "<metadata/>" > "$root/good/org/apache/p/p-core/maven-metadata-central.xml"
+echo "<metadata/>" > "$root/good/org/apache/p/p-core/maven-metadata-release-staging.xml"
 add nexus rsa md5 sha1
 add mismatch rsa sha512; echo "jar other" | sha512sum | cut -d' ' -f1 > "$root/mismatch/$J.sha512"
 add ascsum rsa sha512; echo 0123456789abcdef0123456789abcdef > "$root/ascsum/$J.asc.md5"
@@ -72,7 +73,7 @@ expect_fail() { if run "$@"; then cat "$work/log-$1"; fail "$1 should fail"; fi;
 has() { grep -q -- "$2" "$work/log-$1" || { cat "$work/log-$1"; fail "$1: missing $2"; }; }
 
 expect_pass good
-has good 'CHECKSUM_POLICY: PASS'; has good 'STAGING_ARTIFACTS: 2'; has good 'STAGING_METADATA_FILES: 3'
+has good 'CHECKSUM_POLICY: PASS'; has good 'STAGING_ARTIFACTS: 2'; has good 'STAGING_METADATA_FILES: 4'
 has good 'RSA 3072 bits key-policy PASS'
 expect_pass nexus
 has nexus 'CHECKSUM_POLICY: FINDING'; has nexus 'NO_SHA256_OR_SHA512: 2'; has nexus 'MD5_OR_SHA1_FILES: 4'

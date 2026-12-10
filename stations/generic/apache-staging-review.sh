@@ -121,7 +121,7 @@ def verify_sig(path, asc):
 
 BAD = (b"BADSIG", b"ERRSIG", b"EXPKEYSIG", b"REVKEYSIG", b"EXPSIG")
 SUMS = (".md5", ".sha1", ".sha256", ".sha512")
-META = re.compile(r"^(maven-metadata(-[A-Za-z0-9_.]+)?\.xml|archetype-catalog\.xml)$")
+META = re.compile(r"^(maven-metadata(-[A-Za-z0-9_.-]+)?\.xml|archetype-catalog\.xml)$")
 
 def kind(u):
     n = u.rsplit("/", 1)[-1]

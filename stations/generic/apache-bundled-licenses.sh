@@ -89,6 +89,16 @@ if [[ -n "${BUNDLED_PATH:-}" ]]; then export PATH="${BUNDLED_PATH//\$HOME/$HOME}
 if [[ -n "${BUNDLED_JAVA_HOME:-}" ]]; then export JAVA_HOME="$BUNDLED_JAVA_HOME" PATH="$BUNDLED_JAVA_HOME/bin:$PATH"; fi
 
 cp_file="$OUT/classpath.txt"
+# jarlines <file>: the .jar paths in a colon-separated classpath dump, sorted
+# and unique, into $cp_file. grep exit 1 (no match) is an empty list; any
+# other failure stops the step.
+jarlines() {
+  tr ':' '\n' < "$1" > "$OUT/cp-split" || { log "ERROR: cannot split $1"; exit 1; }
+  local rc=0
+  grep -E '\.jar$' "$OUT/cp-split" > "$OUT/cp-jars" || rc=$?
+  if [[ "$rc" -gt 1 ]]; then log "ERROR: grep failed on $1"; exit 1; fi
+  sort -u "$OUT/cp-jars" > "$cp_file" || { log "ERROR: sort failed"; exit 1; }
+}
 if [[ -n "${BUNDLED_CLASSPATH_FILE:-}" ]]; then
   cp "$BUNDLED_CLASSPATH_FILE" "$cp_file"
   log "CLASSPATH_SOURCE: BUNDLED_CLASSPATH_FILE"
@@ -102,7 +112,7 @@ else
     log "CLASSPATH_SOURCE: sbt $task"
     IFS=';' read -r -a tasks <<< "$task"
     sbt -batch -no-colors "${tasks[@]}" > "$OUT/sbt-export.log" 2>&1 || { log "ERROR: sbt export failed (see $OUT/sbt-export.log)"; exit 1; }
-    grep -E '\.jar(:|$)' "$OUT/sbt-export.log" | tr ':' '\n' | grep '\.jar$' | sort -u > "$cp_file" || true
+    jarlines "$OUT/sbt-export.log"
   elif [[ -f pom.xml ]]; then
     mvn_cmd=mvn; [[ -x ./mvnw ]] && mvn_cmd=./mvnw
     log "CLASSPATH_SOURCE: $mvn_cmd package dependency:build-classpath (runtime)"
@@ -117,7 +127,7 @@ else
       cat "$f" >> "$OUT/mvn-cp-raw" || { log "ERROR: cannot read $f"; exit 1; }
       echo >> "$OUT/mvn-cp-raw"
     done < "$OUT/mvn-cp-files"
-    tr ':' '\n' < "$OUT/mvn-cp-raw" | grep '\.jar$' | sort -u > "$cp_file" || true
+    jarlines "$OUT/mvn-cp-raw"
   else
     log "ERROR: no build.sbt or pom.xml in $src; set BUNDLED_CLASSPATH_FILE"
     exit 1
@@ -129,6 +139,7 @@ if [[ "$n" -eq 0 ]]; then log "ERROR: empty classpath"; exit 1; fi
 
 python3 -I - "$cp_file" "${BUNDLED_OWN_GROUPS:-org.apache.$NAME}" "${bins[@]}" <<'PY'
 import io, os, re, sys, tarfile, zipfile
+import xml.etree.ElementTree as ET
 P = "[bundled-licenses]"
 cp_file, own = sys.argv[1], sys.argv[2].split()
 bins = sys.argv[3:]
@@ -169,29 +180,42 @@ def probe(path, a):
     return names[:3], group
 
 def pom_group(jar):
-    """groupId from the .pom the repository cache keeps beside the jar."""
+    """groupId from the .pom the repository cache keeps beside the jar:
+    project/groupId, else project/parent/groupId (direct children only)."""
     pom = jar[:-4] + ".pom"
     if not os.path.isfile(pom):
         return None
-    text = re.sub(r"<!--.*?-->", "", open(pom, encoding="utf-8", errors="replace").read(), flags=re.S)
-    own = re.sub(r"<(parent|dependencies|dependencyManagement|build|profiles|plugins)>.*?</\1>", "", text, flags=re.S)
-    m = re.search(r"<groupId>\s*([^<\s]+)\s*</groupId>", own) or \
-        re.search(r"<parent>.*?<groupId>\s*([^<\s]+)\s*</groupId>", text, flags=re.S)
-    return m.group(1) if m else None
+    try:
+        root = ET.parse(pom).getroot()
+    except Exception:
+        return None
+    def child(el, name):
+        for c in list(el):
+            if isinstance(c.tag, str) and c.tag.rsplit("}", 1)[-1] == name:
+                return c
+        return None
+    for el in (root, child(root, "parent")):
+        if el is not None:
+            g = child(el, "groupId")
+            if g is not None and g.text and g.text.strip() and "${" not in g.text:
+                return g.text.strip()
+    return None
 
-deps, missing, unreadable, entries_total = [], 0, [], 0
+deps, missing, unreadable, entries_total, first_party = [], 0, [], 0, 0
 for line in open(cp_file):
     p = line.strip()
-    if not p or "/target/" in p:
+    if not p:
         continue
     entries_total += 1
     if not os.path.isfile(p):
         missing += 1
         print(f"{P} MISSING_CLASSPATH_JAR: {p}")
         continue
-    g, a, v = coords(p)
-    if any(g == o or g.startswith(o + ".") for o in own):
+    if "/target/" in p:
+        # The project's own build output.
+        first_party += 1
         continue
+    g, a, v = coords(p)
     try:
         pr, pg = probe(p, a)
     except Exception:
@@ -201,7 +225,11 @@ for line in open(cp_file):
         g = pg
     if g == "?":
         g = pom_group(p) or "?"
+    if any(g == o or g.startswith(o + ".") for o in own):
+        first_party += 1
+        continue
     deps.append((g, a, v, os.path.basename(p), pr))
+print(f"{P} CLASSPATH_FIRST_PARTY: {first_party}")
 print(f"{P} CLASSPATH_DEPENDENCIES: {len(deps)}")
 print(f"{P} CLASSPATH_MISSING_FILES: {missing}")
 for p in unreadable:
@@ -215,24 +243,32 @@ LEGAL = re.compile(r"^(?:[^/]+/)?(LICENSE|NOTICE)[^/]*$")
 
 def members(path):
     """(name, bytes) for root or top-directory LICENSE/NOTICE files and every regular jar member."""
-    out = []
+    out, seen, odd = [], [], []
     if path.endswith(".zip"):
         with zipfile.ZipFile(path) as z:
             for info in z.infolist():
-                n = info.filename
+                n = info.filename.rstrip("/")
+                if not (n.endswith(".jar") or LEGAL.match(n)):
+                    continue
+                seen.append(n)
                 mode = (info.external_attr >> 16) & 0o170000
                 if info.is_dir() or mode not in (0, 0o100000):
+                    odd.append(n)
                     continue
-                if n.endswith(".jar") or LEGAL.match(n):
-                    with z.open(info) as f:
-                        out.append((n, f.read()))
+                with z.open(info) as f:
+                    out.append((n, f.read()))
     else:
         with tarfile.open(path) as t:
             for m in t:
-                n = m.name[2:] if m.name.startswith("./") else m.name
-                if m.isfile() and (n.endswith(".jar") or LEGAL.match(n)):
-                    out.append((n, t.extractfile(m).read()))
-    return out
+                n = (m.name[2:] if m.name.startswith("./") else m.name).rstrip("/")
+                if not (n.endswith(".jar") or LEGAL.match(n)):
+                    continue
+                seen.append(n)
+                if not m.isfile():
+                    odd.append(n)
+                    continue
+                out.append((n, t.extractfile(m).read()))
+    return out, seen, odd
 
 def vtok(v):
     return re.compile(r"(?<![0-9A-Za-z.+_-])" + re.escape(v) + r"(?![0-9A-Za-z]|[.+_-][0-9A-Za-z])")
@@ -252,7 +288,7 @@ total, incomplete = 0, False
 for b in bins:
     print(f"{P} ######## {os.path.basename(b)}")
     try:
-        mem = members(b)
+        mem, seen, odd = members(b)
     except Exception as e:
         print(f"{P} ERROR: cannot read {os.path.basename(b)}: {e}")
         incomplete = True
@@ -266,9 +302,11 @@ for b in bins:
     lic = "\n".join(d.decode("utf-8", "replace") for _, d in lic_m)
     notice = "\n".join(d.decode("utf-8", "replace") for _, d in not_m)
     print(f"{P} LICENSE_FILES: {' '.join(n for n, _ in lic_m)}")
-    names = [n for n, _ in mem]
-    for n in sorted({n for n in names if names.count(n) > 1}):
+    for n in sorted({n for n in seen if seen.count(n) > 1}):
         print(f"{P} DUPLICATE_MEMBER: {n}")
+        incomplete = True
+    for n in sorted(set(odd)):
+        print(f"{P} NONREGULAR_MEMBER: {n}")
         incomplete = True
     jars = {n: d for n, d in mem if n.endswith(".jar")}
     entries = {}
