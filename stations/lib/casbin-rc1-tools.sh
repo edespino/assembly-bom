@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# Toolchain installs and the RAT 0.18 jar scan for the Casbin RC1 review.
+# Sourced by stations/core/<name>/*.sh. Not a step by itself.
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  echo "[casbin-rc1] source this file from a station script" >&2
+  exit 1
+fi
+
+casbin_rc1_stop_dnf() {
+  echo "[casbin-rc1] STOP before dnf: $*" >&2
+  exit 1
+}
+
+casbin_rc1_gpg_path() {
+  local gpg_bin dir
+  gpg_bin="${GPG_BIN:-}"
+  if [[ -z "$gpg_bin" ]]; then
+    gpg_bin=$(command -v gpg || true)
+  fi
+  if [[ -n "$gpg_bin" ]]; then
+    dir=$(dirname "$gpg_bin")
+    export PATH="${dir}:/opt/go/bin:/usr/local/bin:${PATH}"
+  else
+    export PATH="/opt/go/bin:/usr/local/bin:${PATH}"
+  fi
+}
+
+casbin_rc1_require_name() {
+  local want=$1
+  if [[ "${NAME:-}" != "$want" ]]; then
+    echo "[casbin-rc1] NAME must be ${want}" >&2
+    exit 1
+  fi
+  if [[ -z "${HOME:-}" || "$HOME" == "/" ]]; then
+    echo "[casbin-rc1] HOME is unset" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_one_tree() {
+  local parts component_dir listing count dir
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  component_dir="${parts}/${NAME}"
+  if [[ ! -d "$component_dir" ]]; then
+    echo "[casbin-rc1] no extract directory for ${NAME}" >&2
+    exit 1
+  fi
+  if ! listing=$(find "$component_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort); then
+    echo "[casbin-rc1] find failed under ${component_dir}" >&2
+    exit 1
+  fi
+  count=0
+  TREE=""
+  while IFS= read -r dir; do
+    [[ -z "$dir" ]] && continue
+    count=$((count + 1))
+    TREE=$dir
+  done <<< "$listing"
+  if [[ "$count" -ne 1 ]]; then
+    echo "[casbin-rc1] expected one extracted tree, found ${count}" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_fresh_tree() {
+  local out
+  if ! out=$(cd "$TREE" && find . \( -name target -o -type l \) -print); then
+    echo "[casbin-rc1] find failed in the extract" >&2
+    exit 1
+  fi
+  if [[ -n "$out" ]]; then
+    echo "[casbin-rc1] extract is not a fresh tree" >&2
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_need() {
+  local cmd
+  for cmd in "$@"; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      casbin_rc1_stop_dnf "missing command ${cmd}"
+    fi
+  done
+}
+
+casbin_rc1_verify() {
+  local file=$1 algo=$2 want=$3 got
+  case "$algo" in
+    sha256) got=$(sha256sum "$file" | awk '{print $1}') ;;
+    sha512) got=$(sha512sum "$file" | awk '{print $1}') ;;
+    *) echo "[casbin-rc1] unknown digest ${algo}" >&2; exit 1 ;;
+  esac
+  if [[ "$got" != "$want" ]]; then
+    echo "[casbin-rc1] checksum mismatch $(basename "$file")" >&2
+    echo "[casbin-rc1] got ${got}" >&2
+    return 1
+  fi
+}
+
+casbin_rc1_fetch() {
+  local url=$1 dest=$2 algo=$3 want=$4
+  casbin_rc1_need curl
+  case "$algo" in
+    sha256) casbin_rc1_need sha256sum ;;
+    sha512) casbin_rc1_need sha512sum ;;
+  esac
+  mkdir -p "$(dirname "$dest")"
+  if [[ -f "$dest" ]] && casbin_rc1_verify "$dest" "$algo" "$want"; then
+    return 0
+  fi
+  rm -f "$dest" "${dest}.partial"
+  curl -fsSL -A 'release-vote-review/1.0' -o "${dest}.partial" "$url"
+  mv "${dest}.partial" "$dest"
+  casbin_rc1_verify "$dest" "$algo" "$want" || exit 1
+}
+
+CASBIN_RC1_ROOT="${HOME}/toolchains"
+
+casbin_rc1_java17() {
+  local archive top
+  casbin_rc1_need tar
+  if [[ -x "${CASBIN_RC1_ROOT}/jdk-17/bin/java" ]]; then
+    JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
+    return 0
+  fi
+  mkdir -p "${CASBIN_RC1_ROOT}/src"
+  archive="${CASBIN_RC1_ROOT}/src/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
+  casbin_rc1_fetch \
+    "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz" \
+    "$archive" sha256 \
+    "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4"
+  rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+  mkdir -p "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+  tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+  top=$(find "${CASBIN_RC1_ROOT}/jdk-17.tmp" -type f -path '*/bin/java' -print -quit)
+  if [[ -z "$top" ]]; then
+    echo "[casbin-rc1] Temurin archive has no bin/java" >&2
+    exit 1
+  fi
+  top=$(dirname "$(dirname "$top")")
+  rm -rf "${CASBIN_RC1_ROOT}/jdk-17"
+  mv "$top" "${CASBIN_RC1_ROOT}/jdk-17"
+  rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+  JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
+  if [[ ! -x "$JAVA17" ]]; then
+    echo "[casbin-rc1] Temurin java is not executable" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_maven() {
+  local archive
+  casbin_rc1_java17
+  casbin_rc1_need tar
+  if [[ -x "${CASBIN_RC1_ROOT}/maven/bin/mvn" ]]; then
+    MVN="${CASBIN_RC1_ROOT}/maven/bin/mvn"
+    return 0
+  fi
+  mkdir -p "${CASBIN_RC1_ROOT}/src"
+  archive="${CASBIN_RC1_ROOT}/src/apache-maven-3.9.16-bin.tar.gz"
+  casbin_rc1_fetch \
+    "https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz" \
+    "$archive" sha512 \
+    "831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6"
+  rm -rf "${CASBIN_RC1_ROOT}/maven.tmp" "${CASBIN_RC1_ROOT}/maven"
+  mkdir -p "${CASBIN_RC1_ROOT}/maven.tmp"
+  tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/maven.tmp"
+  if [[ ! -x "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16/bin/mvn" ]]; then
+    echo "[casbin-rc1] Maven archive has no bin/mvn" >&2
+    exit 1
+  fi
+  mv "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16" "${CASBIN_RC1_ROOT}/maven"
+  rm -rf "${CASBIN_RC1_ROOT}/maven.tmp"
+  MVN="${CASBIN_RC1_ROOT}/maven/bin/mvn"
+}
+
+casbin_rc1_rat_jar() {
+  local archive jar
+  casbin_rc1_java17
+  casbin_rc1_need tar
+  if [[ -f "${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar" ]]; then
+    RAT_JAR="${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
+    return 0
+  fi
+  mkdir -p "${CASBIN_RC1_ROOT}/src" "${CASBIN_RC1_ROOT}/rat.tmp"
+  archive="${CASBIN_RC1_ROOT}/src/apache-rat-0.18-bin.tar.gz"
+  casbin_rc1_fetch \
+    "https://archive.apache.org/dist/creadur/apache-rat-0.18/apache-rat-0.18-bin.tar.gz" \
+    "$archive" sha512 \
+    "315b16536526838237c42b5e6b613d29adc77e25a6e44a866b2b7f8b162e03d3629d49c9faea86ceb864a36b2c42838b8ce43d6f2db544e961f2259e242748f4"
+  rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
+  mkdir -p "${CASBIN_RC1_ROOT}/rat.tmp"
+  tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/rat.tmp"
+  jar=$(find "${CASBIN_RC1_ROOT}/rat.tmp" -type f -name 'apache-rat-0.18.jar' -print -quit)
+  if [[ -z "$jar" ]]; then
+    echo "[casbin-rc1] RAT archive has no apache-rat-0.18.jar" >&2
+    exit 1
+  fi
+  mkdir -p "${CASBIN_RC1_ROOT}/rat"
+  cp "$jar" "${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
+  rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
+  RAT_JAR="${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
+}
+
+casbin_rc1_python() {
+  local archive top
+  casbin_rc1_need tar
+  if [[ -x "${CASBIN_RC1_ROOT}/python-3.12/bin/python3" ]]; then
+    PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
+    return 0
+  fi
+  mkdir -p "${CASBIN_RC1_ROOT}/src"
+  archive="${CASBIN_RC1_ROOT}/src/cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz"
+  casbin_rc1_fetch \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only.tar.gz" \
+    "$archive" sha256 \
+    "cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7"
+  rm -rf "${CASBIN_RC1_ROOT}/python-3.12.tmp"
+  mkdir -p "${CASBIN_RC1_ROOT}/python-3.12.tmp"
+  tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/python-3.12.tmp"
+  top=$(find "${CASBIN_RC1_ROOT}/python-3.12.tmp" -type f -path '*/bin/python3' -print -quit)
+  if [[ -z "$top" ]]; then
+    echo "[casbin-rc1] Python archive has no bin/python3" >&2
+    exit 1
+  fi
+  top=$(dirname "$(dirname "$top")")
+  rm -rf "${CASBIN_RC1_ROOT}/python-3.12"
+  mv "$top" "${CASBIN_RC1_ROOT}/python-3.12"
+  rm -rf "${CASBIN_RC1_ROOT}/python-3.12.tmp"
+  PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
+}
+
+casbin_rc1_rust() {
+  local init
+  casbin_rc1_need curl
+  export RUSTUP_HOME="${CASBIN_RC1_ROOT}/rustup"
+  export CARGO_HOME="${CASBIN_RC1_ROOT}/cargo"
+  if [[ -x "${CARGO_HOME}/bin/cargo" && -x "${CARGO_HOME}/bin/rustc" ]]; then
+    export PATH="${CARGO_HOME}/bin:${PATH}"
+    return 0
+  fi
+  mkdir -p "${CASBIN_RC1_ROOT}/src"
+  init="${CASBIN_RC1_ROOT}/src/rustup-init"
+  casbin_rc1_fetch \
+    "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" \
+    "$init" sha256 \
+    "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+  chmod 0755 "$init"
+  "$init" -y --no-modify-path --profile minimal --default-toolchain stable
+  export PATH="${CARGO_HOME}/bin:${PATH}"
+  if [[ ! -x "${CARGO_HOME}/bin/cargo" ]]; then
+    echo "[casbin-rc1] rustup did not install cargo" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_lua() {
+  local prefix archive src cc rock pcre2_ok
+  prefix="${CASBIN_RC1_ROOT}/lua-5.4.9"
+  casbin_rc1_need tar make curl
+  if command -v cc >/dev/null 2>&1; then
+    cc=cc
+  elif command -v gcc >/dev/null 2>&1; then
+    cc=gcc
+  else
+    casbin_rc1_stop_dnf "missing cc and gcc, needed to build Lua 5.4.9"
+  fi
+  pcre2_ok=0
+  if [[ -f /usr/include/pcre2.h || -f /usr/include/pcre2/pcre2.h ]]; then
+    pcre2_ok=1
+  elif command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libpcre2-8; then
+    pcre2_ok=1
+  fi
+  if [[ "$pcre2_ok" -eq 0 ]]; then
+    casbin_rc1_stop_dnf "libpcre2 headers are missing, needed to build lrexlib-pcre2 for the Lua tests"
+  fi
+  mkdir -p "${CASBIN_RC1_ROOT}/src"
+  if [[ ! -x "${prefix}/bin/lua" ]]; then
+    archive="${CASBIN_RC1_ROOT}/src/lua-5.4.9.tar.gz"
+    casbin_rc1_fetch "https://www.lua.org/ftp/lua-5.4.9.tar.gz" "$archive" sha256 \
+      "2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6"
+    rm -rf "${CASBIN_RC1_ROOT}/src/lua-5.4.9"
+    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/src"
+    src="${CASBIN_RC1_ROOT}/src/lua-5.4.9"
+    make -C "$src" linux CC="$cc"
+    make -C "$src" install INSTALL_TOP="$prefix"
+  fi
+  if [[ ! -x "${prefix}/bin/luarocks" ]]; then
+    archive="${CASBIN_RC1_ROOT}/src/luarocks-3.12.2.tar.gz"
+    casbin_rc1_fetch "https://luarocks.org/releases/luarocks-3.12.2.tar.gz" "$archive" sha256 \
+      "b0e0c85205841ddd7be485f53d6125766d18a81d226588d2366931e9a1484492"
+    rm -rf "${CASBIN_RC1_ROOT}/src/luarocks-3.12.2"
+    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/src"
+    (
+      cd "${CASBIN_RC1_ROOT}/src/luarocks-3.12.2"
+      ./configure --prefix="$prefix" --lua-version=5.4 \
+        --with-lua-bin="${prefix}/bin" --with-lua-include="${prefix}/include"
+      make
+      make install
+    )
+  fi
+  export PATH="${prefix}/bin:${PATH}"
+  # luacheck and busted are the claimed commands. busted-htest is the
+  # -o htest reporter. lualogging, luaposix, and lrexlib-pcre2 are
+  # requires in this tree. Coverage rocks are not installed.
+  # Versions are unpinned, same as CI.
+  for rock in lualogging busted busted-htest luacheck luaposix lrexlib-pcre2; do
+    if ! luarocks show "$rock" >/dev/null 2>&1; then
+      luarocks install "$rock"
+    fi
+  done
+}
+
+casbin_rc1_elixir() {
+  local otp elixir one line
+  casbin_rc1_need tar unzip
+  otp="${CASBIN_RC1_ROOT}/otp-26.2.5.9"
+  elixir="${CASBIN_RC1_ROOT}/elixir-1.15.8"
+  if [[ ! -x "${otp}/bin/erl" ]]; then
+    mkdir -p "${CASBIN_RC1_ROOT}/src" "${otp}.tmp"
+    casbin_rc1_fetch \
+      "https://builds.hex.pm/builds/otp/ubuntu-20.04/OTP-26.2.5.9.tar.gz" \
+      "${CASBIN_RC1_ROOT}/src/OTP-26.2.5.9.tar.gz" sha256 \
+      "12f4e97a9f9f7b273c8e5b163759663f43f103a2e09538baec5108aee1a629df"
+    rm -rf "${otp}.tmp"
+    mkdir -p "${otp}.tmp"
+    tar -xzf "${CASBIN_RC1_ROOT}/src/OTP-26.2.5.9.tar.gz" -C "${otp}.tmp"
+    if [[ -x "${otp}.tmp/bin/erl" ]]; then
+      rm -rf "$otp"
+      mv "${otp}.tmp" "$otp"
+    else
+      one=$(find "${otp}.tmp" -type f -path '*/bin/erl' -print -quit)
+      if [[ -z "$one" ]]; then
+        echo "[casbin-rc1] OTP archive has no bin/erl" >&2
+        exit 1
+      fi
+      rm -rf "$otp"
+      mv "$(dirname "$(dirname "$one")")" "$otp"
+      rm -rf "${otp}.tmp"
+    fi
+  fi
+  if [[ ! -x "${elixir}/bin/elixir" ]]; then
+    casbin_rc1_fetch \
+      "https://github.com/elixir-lang/elixir/releases/download/v1.15.8/elixir-otp-26.zip" \
+      "${CASBIN_RC1_ROOT}/src/elixir-otp-26.zip" sha256 \
+      "badde8af3d39232761ce9b2f601d73b2ec65d7f20cedd989b36f726b6562ad69"
+    rm -rf "$elixir"
+    mkdir -p "$elixir"
+    unzip -q "${CASBIN_RC1_ROOT}/src/elixir-otp-26.zip" -d "$elixir"
+  fi
+  if [[ ! -x "${elixir}/bin/elixir" || ! -x "${otp}/bin/erl" ]]; then
+    echo "[casbin-rc1] Elixir 1.15.8 or OTP 26.2.5.9 did not install" >&2
+    exit 1
+  fi
+  export PATH="${elixir}/bin:${otp}/bin:${PATH}"
+  line=$(elixir --short-version)
+  case "$line" in
+    1.15.*) ;;
+    *)
+      echo "[casbin-rc1] elixir ${line} does not satisfy ~> 1.15" >&2
+      exit 1
+      ;;
+  esac
+}
+
+casbin_rc1_conformance() {
+  local dest=$1 repo=$2 sha=$3
+  casbin_rc1_need git
+  if [[ ! -d "${dest}/.git" ]]; then
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    git -C "$dest" init
+    git -C "$dest" remote add origin "$repo"
+  fi
+  git -C "$dest" fetch --depth 1 origin "$sha"
+  git -C "$dest" checkout --detach FETCH_HEAD
+  if [[ "$(git -C "$dest" rev-parse HEAD)" != "$sha" ]]; then
+    echo "[casbin-rc1] conformance HEAD is not ${sha}" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_rat_jar_scan() {
+  local report out_dir jar_rc=0 line notes=0 binaries=0 archives=0 standards=0 unapproved="" sum
+  local -a pipe=()
+  casbin_rc1_one_tree
+  casbin_rc1_fresh_tree
+  if [[ ! -f "${TREE}/.rat-excludes" ]]; then
+    echo "[apache-rat] missing .rat-excludes in the extract" >&2
+    exit 1
+  fi
+  casbin_rc1_rat_jar
+  out_dir="${PARTS_DIR:-$HOME/bom-parts}/review-output/${NAME}"
+  mkdir -p "$out_dir"
+  report="${out_dir}/rat-jar.txt"
+  rm -f "$report"
+  echo "[apache-rat] java: ${JAVA17}"
+  echo "[apache-rat] jar: ${RAT_JAR}"
+  echo "[apache-rat] tree: ${TREE}"
+  echo "[apache-rat] command: java -jar apache-rat-0.18.jar --scan-hidden-directories --exclude-file .rat-excludes --dir ."
+  set +e
+  (
+    cd "$TREE"
+    "$JAVA17" -jar "$RAT_JAR" --scan-hidden-directories --exclude-file .rat-excludes --dir .
+  ) | tee "$report"
+  pipe=("${PIPESTATUS[@]}")
+  set -e
+  jar_rc=${pipe[0]}
+  if [[ ${#pipe[@]} -lt 2 || "${pipe[1]}" -ne 0 ]]; then
+    echo "[apache-rat] report capture failed" >&2
+    exit 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      *"Notes:"*) notes=${line##*Notes:}; notes=${notes//[[:space:]]/}; notes=${notes%%[^0-9]*} ;;
+      *"Binaries:"*) binaries=${line##*Binaries:}; binaries=${binaries//[[:space:]]/}; binaries=${binaries%%[^0-9]*} ;;
+      *"Archives:"*) archives=${line##*Archives:}; archives=${archives//[[:space:]]/}; archives=${archives%%[^0-9]*} ;;
+      *"Standards:"*) standards=${line##*Standards:}; standards=${standards//[[:space:]]/}; standards=${standards%%[^0-9]*} ;;
+      *"Unapproved:"*) unapproved=${line##*Unapproved:}; unapproved=${unapproved//[[:space:]]/}; unapproved=${unapproved%%[^0-9]*} ;;
+    esac
+  done < "$report"
+  if [[ -z "$unapproved" ]]; then
+    echo "[apache-rat] report has no Unapproved line" >&2
+    exit 1
+  fi
+  sum=$((notes + binaries + archives + standards))
+  echo "[apache-rat] Notes: ${notes}"
+  echo "[apache-rat] Binaries: ${binaries}"
+  echo "[apache-rat] Archives: ${archives}"
+  echo "[apache-rat] Standards: ${standards}"
+  echo "[apache-rat] Unapproved: ${unapproved}"
+  echo "[apache-rat] jar exit: ${jar_rc}"
+  if [[ "$sum" -eq 0 ]]; then
+    echo "[apache-rat] scanned zero files" >&2
+    exit 1
+  fi
+  local header_exit=0 binary_exit=0 path resolved desc base paths
+  if [[ "$unapproved" -gt 0 || "$jar_rc" -ne 0 ]]; then
+    header_exit=1
+    echo "[apache-rat] HEADER_EXIT 1"
+  else
+    echo "[apache-rat] HEADER_EXIT 0"
+  fi
+  paths="${out_dir}/rat-binary-paths.txt"
+  awk '
+    {
+      line=$0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "") next
+      if (line ~ /^B[[:space:]]+/) {
+        rest=line
+        sub(/^B[[:space:]]+/, "", rest)
+        if (rest == "Binary file") { pending=""; next }
+        if (pending != "") print pending
+        pending=""
+        next
+      }
+      if (line ~ /^(Notes|Binaries|Archives|Standards|Unapproved|Unknown):/) next
+      if (line ~ /^(S|N|AL|!|\?)[[:space:]]/) next
+      pending=line
+    }
+  ' "$report" > "$paths"
+  while IFS= read -r path; do
+    [[ -z "$path" ]] && continue
+    path=${path#/}
+    resolved="${TREE}/${path}"
+    base=$(basename "$path" | tr '[:upper:]' '[:lower:]')
+    case "$base" in
+      *.so|*.so.[0-9]*|*.dylib|*.dylib.[0-9]*|*.dll|*.class|*.jar|*.o|*.a|*.exe|*.pyc|*.whl|*.node)
+        echo "[apache-rat] compiled: ${path}"
+        binary_exit=1
+        continue
+        ;;
+    esac
+    if [[ ! -e "$resolved" ]] || ! command -v file >/dev/null 2>&1; then
+      case "$base" in
+        *.png|*.jpg|*.jpeg|*.gif|*.ico|*.svg|*.webp|*.bmp|*.tif|*.tiff|*.woff|*.woff2|*.ttf|*.eot|*.otf|*.pdf|*.mp3|*.mp4|*.wav|*.ogg|*.webm|*.avif|*.icns|*.gz|*.zip|*.tar|*.tgz|*.bz2|*.xz|*.7z)
+          continue
+          ;;
+      esac
+      echo "[apache-rat] unresolved binary mark: ${path}"
+      binary_exit=1
+      continue
+    fi
+    desc=$(file -b -- "$resolved" 2>/dev/null || true)
+    desc=$(printf '%s' "$desc" | tr '[:upper:]' '[:lower:]')
+    case "$desc" in
+      *elf*|*mach-o*|*pe32*|*ms-dos*|*java?class*|*byte-compiled*|*shared?object*|*ar?archive*)
+        echo "[apache-rat] compiled: ${path}"
+        binary_exit=1
+        ;;
+    esac
+  done < "$paths"
+  if [[ "$binary_exit" -eq 0 ]]; then
+    echo "[apache-rat] No compiled binaries in the RAT binary list"
+    echo "[apache-rat] BINARY_EXIT 0"
+  else
+    echo "[apache-rat] BINARY_EXIT 1"
+  fi
+  if [[ "$header_exit" -ne 0 || "$binary_exit" -ne 0 ]]; then
+    exit 1
+  fi
+}
