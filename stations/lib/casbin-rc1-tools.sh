@@ -182,12 +182,11 @@ casbin_rc1_href_is_archive() {
   return 1
 }
 
-# mode raw: the href is the output name, which is what the curl branch
-# downloads. mode base: the no-slash fallback keeps only the last segment.
-# Prints ok when every archive name is one safe file name, or none when
-# the page has no archive href. An unsafe name fails.
+# The href is the file name. A directory prefix is not removed.
+# Prints ok when every archive href is one safe file name, or none
+# when the page has no archive href. An unsafe href fails.
 casbin_rc1_listing_page_ok() {
-  local page=$1 mode=$2 rest name saw=0
+  local page=$1 rest name saw=0
   rest=$page
   while [[ "$rest" == *'href="'* ]]; do
     rest=${rest#*href=\"}
@@ -203,9 +202,6 @@ casbin_rc1_listing_page_ok() {
       continue
     fi
     saw=1
-    if [[ "$mode" == base ]]; then
-      name=${name##*/}
-    fi
     if ! casbin_rc1_name_is_safe "$name"; then
       echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
       return 1
@@ -238,10 +234,9 @@ casbin_rc1_http_body_ok() {
   printf '%s' "$body"
 }
 
-# Names from one listing body. mode raw keeps the href. mode base keeps
-# the last segment, which is the no-slash fallback.
+# Names from one listing body. The href is kept as the file name.
 casbin_rc1_listing_names() {
-  local page=$1 mode=$2 rest name
+  local page=$1 rest name
   rest=$page
   while [[ "$rest" == *'href="'* ]]; do
     rest=${rest#*href=\"}
@@ -255,9 +250,6 @@ casbin_rc1_listing_names() {
     fi
     if ! casbin_rc1_href_is_archive "$name"; then
       continue
-    fi
-    if [[ "$mode" == base ]]; then
-      name=${name##*/}
     fi
     if ! casbin_rc1_name_is_safe "$name"; then
       echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
@@ -304,10 +296,12 @@ casbin_rc1_download_name() {
   fi
 }
 
-# Fetch the listing once, keep those names, and download only them.
-# A second listing fetch is not used as the output name.
+# One directory listing, at the release URL with one trailing slash.
+# Each archive href must already be one file name. That name is the
+# URL path segment. A nested href fails. The bare URL is not fetched.
+# The artifact directory is removed only after the listing is accepted.
 casbin_rc1_discover_release() {
-  local url page status mode names name dir srcs bins
+  local url page status names name dir srcs bins
   url="${RELEASE_URL:-}"
   if [[ -z "$url" ]]; then
     echo "[casbin-rc1] RELEASE_URL is empty" >&2
@@ -317,18 +311,27 @@ casbin_rc1_discover_release() {
     url=${url%/}
   done
   page=$(casbin_rc1_http_body_ok "${url}/") || exit 1
-  status=$(casbin_rc1_listing_page_ok "$page" raw) || exit 1
-  mode=raw
-  if [[ "$status" == none ]]; then
-    page=$(casbin_rc1_http_body_ok "$url") || exit 1
-    status=$(casbin_rc1_listing_page_ok "$page" base) || exit 1
-    mode=base
+  if [[ -z "$page" ]]; then
+    echo "[casbin-rc1] listing is empty" >&2
+    exit 1
   fi
+  status=$(casbin_rc1_listing_page_ok "$page") || exit 1
   if [[ "$status" != ok ]]; then
     echo "[casbin-rc1] listing has no archives" >&2
     exit 1
   fi
-  names=$(casbin_rc1_listing_names "$page" "$mode") || exit 1
+  names=$(casbin_rc1_listing_names "$page") || exit 1
+  if [[ -z "${names//$'\n'/}" ]]; then
+    echo "[casbin-rc1] listing has no archives" >&2
+    exit 1
+  fi
+  while IFS= read -r name || [[ -n "${name:-}" ]]; do
+    [[ -z "$name" ]] && continue
+    if ! casbin_rc1_name_is_safe "${name}.asc" || ! casbin_rc1_name_is_safe "${name}.sha512"; then
+      echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
+      exit 1
+    fi
+  done <<< "$names"
   casbin_rc1_clear_artifact_dir
   srcs=""
   bins=""
@@ -1290,8 +1293,26 @@ casbin_rc1_luarocks_bin_ok() {
   casbin_rc1_cached_tool_ok "${1}/bin/luarocks" "$1" "3.12.2" --version
 }
 
+# Publish a staged Lua tree only after both tools resolve inside it.
+# The live prefix is replaced by that tree. Removal goes through
+# reset_child, which unlinks a symlink and does not follow it.
+casbin_rc1_lua_publish_staged() {
+  local root=$1 staged=$2 prefix
+  if ! casbin_rc1_lua_bin_ok "$staged" || ! casbin_rc1_luarocks_bin_ok "$staged"; then
+    echo "[casbin-rc1] staged Lua is not the pinned install" >&2
+    return 1
+  fi
+  casbin_rc1_publish_tree "$root" "lua-5.4.9" "$staged" || return 1
+  root=$(cd "$root" && pwd -P) || return 1
+  prefix="${root}/lua-5.4.9"
+  if ! casbin_rc1_lua_bin_ok "$prefix" || ! casbin_rc1_luarocks_bin_ok "$prefix"; then
+    echo "[casbin-rc1] Lua 5.4.9 or LuaRocks 3.12.2 is not the pinned install" >&2
+    return 1
+  fi
+}
+
 casbin_rc1_lua() {
-  local prefix archive src cc rock pcre2_ok
+  local prefix root stage src cc rock pcre2_ok
   prefix="${CASBIN_RC1_ROOT}/lua-5.4.9"
   casbin_rc1_need tar make curl
   if command -v cc >/dev/null 2>&1; then
@@ -1310,40 +1331,53 @@ casbin_rc1_lua() {
   if [[ "$pcre2_ok" -eq 0 ]]; then
     casbin_rc1_stop_dnf "libpcre2 headers are missing, needed to build lrexlib-pcre2 for the Lua tests"
   fi
-  mkdir -p "${CASBIN_RC1_ROOT}/src"
-  if ! casbin_rc1_lua_bin_ok "$prefix"; then
-    if [[ -L "$prefix" ]]; then
-      rm -- "$prefix"
+  if ! casbin_rc1_lua_bin_ok "$prefix" || ! casbin_rc1_luarocks_bin_ok "$prefix"; then
+    [[ -d "${CASBIN_RC1_ROOT:-}" ]] || {
+      echo "[casbin-rc1] toolchain root is not a directory" >&2
+      exit 1
+    }
+    root=$(cd "${CASBIN_RC1_ROOT}" && pwd -P) || exit 1
+    if [[ -L "${root}/src" ]]; then
+      echo "[casbin-rc1] toolchain src is a symlink" >&2
+      exit 1
     fi
-    rm -f -- "${prefix}/bin/lua"
-    mkdir -p -- "$prefix"
-    archive="${CASBIN_RC1_ROOT}/src/lua-5.4.9.tar.gz"
-    casbin_rc1_fetch "https://www.lua.org/ftp/lua-5.4.9.tar.gz" "$archive" sha256 \
+    mkdir -p -- "${root}/src" || exit 1
+    src=$(cd "${root}/src" && pwd -P) || exit 1
+    if [[ "$src" != "${root}/src" ]]; then
+      echo "[casbin-rc1] toolchain src escapes the toolchain root" >&2
+      exit 1
+    fi
+    # Digests are checked before the live prefix is replaced.
+    casbin_rc1_fetch "https://www.lua.org/ftp/lua-5.4.9.tar.gz" \
+      "${src}/lua-5.4.9.tar.gz" sha256 \
       "2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6"
-    rm -rf "${CASBIN_RC1_ROOT}/src/lua-5.4.9"
-    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/src"
-    src="${CASBIN_RC1_ROOT}/src/lua-5.4.9"
-    make -C "$src" linux CC="$cc"
-    make -C "$src" install INSTALL_TOP="$prefix"
-  fi
-  if ! casbin_rc1_luarocks_bin_ok "$prefix"; then
-    rm -f -- "${prefix}/bin/luarocks"
-    archive="${CASBIN_RC1_ROOT}/src/luarocks-3.12.2.tar.gz"
-    casbin_rc1_fetch "https://luarocks.org/releases/luarocks-3.12.2.tar.gz" "$archive" sha256 \
+    casbin_rc1_fetch "https://luarocks.org/releases/luarocks-3.12.2.tar.gz" \
+      "${src}/luarocks-3.12.2.tar.gz" sha256 \
       "b0e0c85205841ddd7be485f53d6125766d18a81d226588d2366931e9a1484492"
-    rm -rf "${CASBIN_RC1_ROOT}/src/luarocks-3.12.2"
-    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/src"
+    casbin_rc1_reset_child "$root" "lua-5.4.9-stage" || exit 1
+    mkdir -p -- "${root}/lua-5.4.9-stage" || exit 1
+    stage=$(cd "${root}/lua-5.4.9-stage" && pwd -P) || exit 1
+    if [[ -L "${root}/lua-5.4.9-stage" || "$stage" != "${root}/lua-5.4.9-stage" ]]; then
+      echo "[casbin-rc1] Lua staging directory is not owned" >&2
+      exit 1
+    fi
+    casbin_rc1_reset_child "$src" "lua-5.4.9" || exit 1
+    tar -xzf "${src}/lua-5.4.9.tar.gz" -C "$src"
+    make -C "${src}/lua-5.4.9" linux CC="$cc"
+    make -C "${src}/lua-5.4.9" install INSTALL_TOP="$stage"
+    casbin_rc1_reset_child "$src" "lua-5.4.9" || exit 1
+    casbin_rc1_reset_child "$src" "luarocks-3.12.2" || exit 1
+    tar -xzf "${src}/luarocks-3.12.2.tar.gz" -C "$src"
     (
-      cd "${CASBIN_RC1_ROOT}/src/luarocks-3.12.2"
-      ./configure --prefix="$prefix" --lua-version=5.4 \
-        --with-lua-bin="${prefix}/bin" --with-lua-include="${prefix}/include"
+      cd "${src}/luarocks-3.12.2"
+      ./configure --prefix="$stage" --lua-version=5.4 \
+        --with-lua-bin="${stage}/bin" --with-lua-include="${stage}/include"
       make
       make install
     )
-  fi
-  if ! casbin_rc1_lua_bin_ok "$prefix" || ! casbin_rc1_luarocks_bin_ok "$prefix"; then
-    echo "[casbin-rc1] Lua 5.4.9 or LuaRocks 3.12.2 is not the pinned install" >&2
-    exit 1
+    casbin_rc1_reset_child "$src" "luarocks-3.12.2" || exit 1
+    casbin_rc1_lua_publish_staged "$root" "$stage" || exit 1
+    prefix="${root}/lua-5.4.9"
   fi
   export PATH="${prefix}/bin:${PATH}"
   # luacheck and busted are the claimed commands. busted-htest is the

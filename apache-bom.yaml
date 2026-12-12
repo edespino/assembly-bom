@@ -509,11 +509,12 @@ products:
         # Lua and Elixir have a core apache-rat.sh that runs generic RAT
         # with the pinned Java 17 and Maven 3.9.
         # Each component has a core apache-discover-and-verify-release.sh.
-        # It fetches one listing and keeps those file names. A failed
-        # fetch stops the step. It then removes the artifact directory
-        # and downloads each archive, signature, and checksum into that
-        # directory under one file name. Later stations read that same
-        # directory. Generic discover is not used.
+        # It fetches one directory listing. A failed, empty, or unsafe
+        # listing stops the step before the artifact directory is
+        # removed. Each archive href must already be one file name,
+        # and that name is the URL path segment. A second listing is
+        # not fetched. Later stations read that same directory.
+        # Generic discover is not used.
         # Each component has a core apache-key-policy.sh. It requires a
         # nonempty 8 or 16 hex signer pin, then every discovery manifest
         # entry to have its archive and signature as direct regular files
