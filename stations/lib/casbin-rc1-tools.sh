@@ -319,20 +319,8 @@ casbin_rc1_reject_artifact_overlap() {
   parts="${PARTS_DIR:-$HOME/bom-parts}"
   art=$(casbin_rc1_artifacts_path)
   comp="${parts}/${NAME}"
-  # A symlink is not a real artifact directory. Reject it before
-  # extract removes the component directory.
-  if [[ -L "$art" ]]; then
-    echo "[casbin-rc1] artifact directory is not a real directory" >&2
-    exit 1
-  fi
-  if [[ -e "$art" && ! -d "$art" ]]; then
-    echo "[casbin-rc1] artifact directory is not a real directory" >&2
-    exit 1
-  fi
-  if [[ -L "$comp" ]]; then
-    echo "[casbin-rc1] extract directory is not a real directory" >&2
-    exit 1
-  fi
+  # Discovery may unlink an owned symlink without following it.
+  # Extraction rejects that symlink before it clears the component.
   if [[ "$art" == "$comp" || "$art" == "$comp"/* || "$comp" == "$art"/* ]]; then
     echo "[casbin-rc1] artifact directory overlaps the extract directory" >&2
     exit 1
@@ -608,8 +596,32 @@ casbin_rc1_extract_names() {
   done <<< "$body"
 }
 
+# Extraction reads the manifests from the artifact directory after it
+# removes the previous extract. The artifact directory must already be
+# the real NAME-artifacts child. A symlink is left in place.
+casbin_rc1_require_real_artifact_dir() {
+  local path parts resolved
+  path=$(casbin_rc1_artifacts_path)
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  if [[ ! -d "$parts" ]]; then
+    echo "[casbin-rc1] artifact directory is not a real directory" >&2
+    exit 1
+  fi
+  parts=$(cd "$parts" && pwd -P) || exit 1
+  if [[ -L "$path" || ! -d "$path" ]]; then
+    echo "[casbin-rc1] artifact directory is not a real directory" >&2
+    exit 1
+  fi
+  resolved=$(cd "$path" && pwd -P) || exit 1
+  if [[ "$resolved" != "${parts}/${NAME}-artifacts" ]]; then
+    echo "[casbin-rc1] artifact directory is not owned by ${NAME}" >&2
+    exit 1
+  fi
+}
+
 casbin_rc1_extract_discovered() {
   local path parts component_dir src_body bin_body line src_count=0
+  casbin_rc1_require_real_artifact_dir
   casbin_rc1_reject_artifact_overlap
   path=$(casbin_rc1_artifacts_path)
   parts="${PARTS_DIR:-$HOME/bom-parts}"
