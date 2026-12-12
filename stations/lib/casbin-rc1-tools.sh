@@ -527,10 +527,10 @@ casbin_rc1_extract_discovered() {
   casbin_rc1_require_reviewed_trees || casbin_rc1_extract_abort ""
 }
 
-# The release URL path must carry the pinned version as a complete dotted
-# token. The last path segment must carry the pinned candidate. A dot is
-# not a token boundary: 2.9.0 does not match 2.9.0.1 or 1.2.9.0.
-# The authority is not a path. A URL with no path fails.
+# The release URL path must carry the pinned version as one complete dotted
+# token. The last path segment must carry the pinned candidate. The token is
+# the whole dotted number: 2.9.0 does not match 1.2.9.0, 2.9.0.1, a1.2.9.0,
+# or 2.9.0.1b. The authority is not a path. A URL with no path fails.
 casbin_rc1_release_url_path() {
   local url=$1 rest after path
   rest=${url%%\?*}
@@ -558,12 +558,12 @@ casbin_rc1_token_in() {
   [[ "$text" =~ $re ]]
 }
 
-# The dotted token must stand alone. A letter glued to either side is
-# not a match, and a longer dotted token is not a match: 2.9.0 does
-# not match a2.9.0, 2.9.0b, 2.9.0.1, or 1.2.9.0.
+# Take each maximal dotted number, then compare it with the pin.
+# A dot does not end the number, so 2.9.0 is not taken from 1.2.9.0
+# or from 2.9.0.1b. A letter glued to either side is not a boundary.
 casbin_rc1_version_token_eq() {
   local text=$1 version=$2 token found=0 listing
-  listing=$(printf '%s\n' "$text" | grep -oE '(^|[^0-9A-Za-z])[0-9]+(\.[0-9]+)+([^0-9A-Za-z]|$)' || true)
+  listing=$(printf '%s\n' "$text" | grep -oE '(^|[^0-9A-Za-z.])[0-9]+(\.[0-9]+)+($|[^0-9A-Za-z.])' || true)
   while IFS= read -r token; do
     [[ -z "$token" ]] && continue
     token=${token##[^0-9]}
@@ -1064,17 +1064,37 @@ casbin_rc1_otp_version_ok() {
   [[ "$ver" == "$want" ]]
 }
 
-# The version file and the VM that bin/erl starts must be the same
-# install. code:root_dir() has to be this prefix's lib/erlang.
-casbin_rc1_otp_runtime_ok() {
-  local root=$1 runtime got resolved
+# OTP installs $prefix/bin/erl as a symlink to the launcher under
+# $prefix/lib/erlang. Follow it. The final target must be a regular
+# executable inside the runtime whose OTP_VERSION was checked.
+casbin_rc1_otp_launcher() {
+  local root=$1 runtime launcher target
   casbin_rc1_otp_version_ok "$root" || return 1
   root=$(cd "$root" && pwd -P) || return 1
-  if [[ -L "${root}/bin/erl" || ! -x "${root}/bin/erl" ]]; then
+  runtime="${root}/lib/erlang"
+  launcher="${root}/bin/erl"
+  if [[ ! -e "$launcher" || ! -x "$launcher" ]]; then
     return 1
   fi
+  target=$(readlink -f "$launcher") || return 1
+  if [[ -L "$target" || ! -f "$target" || ! -x "$target" ]]; then
+    return 1
+  fi
+  case "$target" in
+    "$runtime"/*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$target"
+}
+
+# The VM that the resolved launcher starts must report this runtime.
+# code:root_dir() has to be this prefix's lib/erlang.
+casbin_rc1_otp_runtime_ok() {
+  local root=$1 runtime launcher got resolved
+  launcher=$(casbin_rc1_otp_launcher "$root") || return 1
+  root=$(cd "$root" && pwd -P) || return 1
   runtime="${root}/lib/erlang"
-  if ! got=$("${root}/bin/erl" -noshell -eval 'io:format("~s",[code:root_dir()]), halt(0).'); then
+  if ! got=$("$launcher" -noshell -eval 'io:format("~s",[code:root_dir()]), halt(0).'); then
     return 1
   fi
   got=${got//$'\r'/}
@@ -1100,8 +1120,9 @@ casbin_rc1_elixir_short_ok() {
 # Prints nothing and returns 0 when this OTP's crypto NIF links OpenSSL 3
 # and the ssl application starts. A prebuilt that needs libcrypto.so.1.1 fails.
 casbin_rc1_otp_crypto_ok() {
-  local root=$1 lib
-  lib=$("$root/bin/erl" -noshell -eval 'case crypto:info_lib() of [{_,_,V}|_] -> io:format("~s",[V]); _ -> io:format("missing") end, halt(0).') || return 1
+  local root=$1 lib launcher
+  launcher=$(casbin_rc1_otp_launcher "$root") || return 1
+  lib=$("$launcher" -noshell -eval 'case crypto:info_lib() of [{_,_,V}|_] -> io:format("~s",[V]); _ -> io:format("missing") end, halt(0).') || return 1
   case "$lib" in
     "OpenSSL 3"*) ;;
     *)
@@ -1109,11 +1130,11 @@ casbin_rc1_otp_crypto_ok() {
       return 1
       ;;
   esac
-  "$root/bin/erl" -noshell -eval 'case application:ensure_all_started(ssl) of {ok,_} -> halt(0); _ -> halt(1) end.' || return 1
+  "$launcher" -noshell -eval 'case application:ensure_all_started(ssl) of {ok,_} -> halt(0); _ -> halt(1) end.' || return 1
 }
 
 casbin_rc1_elixir() {
-  local otp elixir jobs src
+  local otp elixir jobs src launcher launcher_bin otp_root
   casbin_rc1_need tar unzip
   otp="${CASBIN_RC1_ROOT}/otp-26.2.5.9"
   elixir="${CASBIN_RC1_ROOT}/elixir-1.15.8"
@@ -1144,7 +1165,11 @@ casbin_rc1_elixir() {
     case "$jobs" in
       ''|*[!0-9]*) jobs=1 ;;
     esac
+    # assemble exports INSTALL_PREFIX. OTP 26 uses that value as DESTDIR
+    # when DESTDIR is unset, which stages the install outside --prefix.
     (
+      unset INSTALL_PREFIX
+      unset DESTDIR
       cd "$src"
       ./configure --prefix="$otp"
       make -j"$jobs"
@@ -1164,7 +1189,20 @@ casbin_rc1_elixir() {
     echo "[casbin-rc1] OTP crypto or TLS check failed" >&2
     exit 1
   fi
-  export PATH="${otp}/bin:${PATH}"
+  if ! launcher=$(casbin_rc1_otp_launcher "$otp"); then
+    echo "[casbin-rc1] OTP runtime is not 26.2.5.9 at the install root" >&2
+    exit 1
+  fi
+  launcher_bin=$(cd "$(dirname "$launcher")" && pwd -P) || exit 1
+  otp_root=$(cd "$otp" && pwd -P) || exit 1
+  case "$launcher_bin" in
+    "${otp_root}/lib/erlang"/*) ;;
+    *)
+      echo "[casbin-rc1] OTP launcher is outside the install root" >&2
+      exit 1
+      ;;
+  esac
+  export PATH="${launcher_bin}:${otp}/bin:${PATH}"
   if [[ ! -x "${elixir}/bin/elixir" ]] || ! casbin_rc1_elixir_short_ok "${elixir}/bin/elixir"; then
     casbin_rc1_fetch \
       "https://github.com/elixir-lang/elixir/releases/download/v1.15.8/elixir-otp-26.zip" \
@@ -1178,7 +1216,7 @@ casbin_rc1_elixir() {
     echo "[casbin-rc1] Elixir 1.15.8 or OTP 26.2.5.9 did not install" >&2
     exit 1
   fi
-  export PATH="${elixir}/bin:${otp}/bin:${PATH}"
+  export PATH="${elixir}/bin:${launcher_bin}:${otp}/bin:${PATH}"
   if ! casbin_rc1_elixir_short_ok "${elixir}/bin/elixir"; then
     echo "[casbin-rc1] elixir is not 1.15.8" >&2
     exit 1
@@ -1218,27 +1256,47 @@ casbin_rc1_conformance() {
   fi
 }
 
-# A Binaries counter is a leading unsigned integer. RAT 0.18 writes
-# "Binaries: 94    A count of binary files." A missing line, a value
-# that does not start with an integer, digits glued to more text, or
-# two counters that disagree all fail.
+# The binary count is the one Binaries line in the Counters section.
+# The integer must follow that label. RAT 0.18 writes
+# "Binaries: 94    A count of binary files." A path that merely
+# contains the label, a second label later on the line, a missing
+# line, or two counter lines all fail.
 casbin_rc1_rat_binary_counter() {
-  local report=$1 line raw num saw=0 value=""
+  local report=$1 line trimmed raw saw=0 value="" state=0
   while IFS= read -r line || [[ -n "${line:-}" ]]; do
-    case "$line" in
-      *"Binaries:"*)
-        raw=${line##*Binaries:}
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+    if [[ "$state" -eq 0 && "$trimmed" == "Counters" ]]; then
+      state=1
+      continue
+    fi
+    if [[ "$state" -eq 1 ]]; then
+      case "$trimmed" in
+        -----*) state=2 ;;
+        *) state=0 ;;
+      esac
+      continue
+    fi
+    if [[ "$state" -ne 2 ]]; then
+      continue
+    fi
+    if [[ -z "$trimmed" || "$trimmed" == -----* || "$trimmed" == \** ]]; then
+      state=0
+      continue
+    fi
+    case "$trimmed" in
+      "Binaries:"*)
+        raw=${trimmed#"Binaries:"}
         raw=${raw#"${raw%%[![:space:]]*}"}
         raw=${raw%"${raw##*[![:space:]]}"}
         if [[ ! "$raw" =~ ^([0-9]+)([[:space:]].*)?$ ]]; then
           return 1
         fi
-        num=${BASH_REMATCH[1]}
-        saw=1
-        if [[ -n "$value" && "$value" != "$num" ]]; then
+        if [[ "$saw" -eq 1 ]]; then
           return 1
         fi
-        value=$num
+        saw=1
+        value=${BASH_REMATCH[1]}
         ;;
     esac
   done < "$report"
