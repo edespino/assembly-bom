@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# Remove the casbin-rs artifact directory, then run generic discover.
-# Generic discover keeps an archive, a signature, or a checksum when
-# that filename is already present. Clearing the directory makes the
-# three files one new set. Later stations read this same directory.
+# Fetch one casbin-rs listing, then download those names into the
+# casbin-rs artifact directory. A failed fetch stops the step.
 set -euo pipefail
 IFS=$'\n\t'
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/casbin-rc1-tools.sh"
 casbin_rc1_require_name casbin-rs
-casbin_rc1_require_listing_names
-casbin_rc1_clear_artifact_dir
-exec bash "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../generic" && pwd)/apache-discover-and-verify-release.sh"
+casbin_rc1_discover_release

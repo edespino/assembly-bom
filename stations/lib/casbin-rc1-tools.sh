@@ -218,12 +218,19 @@ casbin_rc1_listing_page_ok() {
   fi
 }
 
-casbin_rc1_http_body() {
+# A failed fetch is a failure. An empty body is not a successful page.
+casbin_rc1_http_body_ok() {
   local url=$1 body
   if command -v curl >/dev/null 2>&1; then
-    body=$(curl -s --max-time 60 "$url" || true)
+    body=$(curl -fsS --max-time 60 -- "$url") || {
+      echo "[casbin-rc1] listing fetch failed: ${url}" >&2
+      return 1
+    }
   elif command -v wget >/dev/null 2>&1; then
-    body=$(wget -q -O - "$url" || true)
+    body=$(wget -q -O - -- "$url") || {
+      echo "[casbin-rc1] listing fetch failed: ${url}" >&2
+      return 1
+    }
   else
     echo "[casbin-rc1] listing tool is missing" >&2
     return 1
@@ -231,10 +238,76 @@ casbin_rc1_http_body() {
   printf '%s' "$body"
 }
 
-# Run before generic discover. The slash listing is checked as raw
-# output names. Only an empty listing falls through to basenames.
-casbin_rc1_require_listing_names() {
-  local page status url
+# Names from one listing body. mode raw keeps the href. mode base keeps
+# the last segment, which is the no-slash fallback.
+casbin_rc1_listing_names() {
+  local page=$1 mode=$2 rest name
+  rest=$page
+  while [[ "$rest" == *'href="'* ]]; do
+    rest=${rest#*href=\"}
+    name=${rest%%\"*}
+    if [[ "$name" == "$rest" ]]; then
+      break
+    fi
+    rest=${rest#"$name"}
+    if [[ "$rest" == \"* ]]; then
+      rest=${rest#\"}
+    fi
+    if ! casbin_rc1_href_is_archive "$name"; then
+      continue
+    fi
+    if [[ "$mode" == base ]]; then
+      name=${name##*/}
+    fi
+    if ! casbin_rc1_name_is_safe "$name"; then
+      echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
+      return 1
+    fi
+    printf '%s\n' "$name"
+  done
+}
+
+# The opened path is the owned artifact directory plus one file name.
+casbin_rc1_output_file() {
+  local name=$1 dir dest parts
+  if ! casbin_rc1_name_is_safe "$name"; then
+    echo "[casbin-rc1] output name is not a file name: ${name}" >&2
+    return 1
+  fi
+  dir=$(casbin_rc1_artifacts_path)
+  mkdir -p -- "$dir" || return 1
+  dir=$(cd "$dir" && pwd -P) || return 1
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  parts=$(cd "$parts" && pwd -P) || return 1
+  if [[ "$dir" != "${parts}/${NAME}-artifacts" ]]; then
+    echo "[casbin-rc1] artifact directory is not owned by ${NAME}" >&2
+    return 1
+  fi
+  dest="${dir}/${name}"
+  if [[ "${dest#"${dir}/"}" != "$name" ]]; then
+    echo "[casbin-rc1] output path escapes ${dir}" >&2
+    return 1
+  fi
+  printf '%s\n' "$dest"
+}
+
+casbin_rc1_download_name() {
+  local url=$1 name=$2 dest
+  dest=$(casbin_rc1_output_file "$name") || return 1
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 120 -o "$dest" -- "${url}/${name}" || return 1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$dest" -- "${url}/${name}" || return 1
+  else
+    echo "[casbin-rc1] listing tool is missing" >&2
+    return 1
+  fi
+}
+
+# Fetch the listing once, keep those names, and download only them.
+# A second listing fetch is not used as the output name.
+casbin_rc1_discover_release() {
+  local url page status mode names name dir srcs bins
   url="${RELEASE_URL:-}"
   if [[ -z "$url" ]]; then
     echo "[casbin-rc1] RELEASE_URL is empty" >&2
@@ -243,14 +316,37 @@ casbin_rc1_require_listing_names() {
   while [[ "$url" == */ ]]; do
     url=${url%/}
   done
-  page=$(casbin_rc1_http_body "${url}/") || exit 1
+  page=$(casbin_rc1_http_body_ok "${url}/") || exit 1
   status=$(casbin_rc1_listing_page_ok "$page" raw) || exit 1
-  if [[ "$status" == ok ]]; then
-    return 0
+  mode=raw
+  if [[ "$status" == none ]]; then
+    page=$(casbin_rc1_http_body_ok "$url") || exit 1
+    status=$(casbin_rc1_listing_page_ok "$page" base) || exit 1
+    mode=base
   fi
-  page=$(casbin_rc1_http_body "$url") || exit 1
-  status=$(casbin_rc1_listing_page_ok "$page" base) || exit 1
-  return 0
+  if [[ "$status" != ok ]]; then
+    echo "[casbin-rc1] listing has no archives" >&2
+    exit 1
+  fi
+  names=$(casbin_rc1_listing_names "$page" "$mode") || exit 1
+  casbin_rc1_clear_artifact_dir
+  srcs=""
+  bins=""
+  while IFS= read -r name || [[ -n "${name:-}" ]]; do
+    [[ -z "$name" ]] && continue
+    casbin_rc1_download_name "$url" "$name" || exit 1
+    casbin_rc1_download_name "$url" "${name}.asc" || exit 1
+    casbin_rc1_download_name "$url" "${name}.sha512" || exit 1
+    dir=$(casbin_rc1_output_file "$name") || exit 1
+    casbin_rc1_verify_archive_sha512 "$dir" || exit 1
+    case "$name" in
+      *-src.*|*-source.*) srcs="${srcs}${name}"$'\n' ;;
+      *) bins="${bins}${name}"$'\n' ;;
+    esac
+  done <<< "$names"
+  dir=$(casbin_rc1_artifacts_path)
+  printf '%s' "$srcs" > "${dir}/.discovered-src-artifacts"
+  printf '%s' "$bins" > "${dir}/.discovered-bin-artifacts"
 }
 
 # Generic key policy lists signatures with find -type f and does not
@@ -626,6 +722,9 @@ casbin_rc1_extract_discovered() {
   path=$(casbin_rc1_artifacts_path)
   parts="${PARTS_DIR:-$HOME/bom-parts}"
   component_dir="${parts}/${NAME}"
+  # Checksums fail closed before the previous extract is removed.
+  casbin_rc1_verify_discovered_checksums "$path" ".discovered-src-artifacts" || exit 1
+  casbin_rc1_verify_discovered_checksums "$path" ".discovered-bin-artifacts" || exit 1
   casbin_rc1_clear_component_dir || casbin_rc1_extract_abort "" "cannot remove a previous extract"
   mkdir -p -- "$component_dir" || casbin_rc1_extract_abort "" "cannot create the extract directory"
   casbin_rc1_load_manifest "${path}/.discovered-src-artifacts" || casbin_rc1_extract_abort "" "cannot read the source manifest"
@@ -767,6 +866,52 @@ casbin_rc1_require_release_pins() {
   fi
 }
 
+# The sidecar's first field is a SHA-512 digest. Empty reads, a missing
+# sha512sum, a short digest, and a mismatch all fail.
+casbin_rc1_verify_archive_sha512() {
+  local archive=$1 sidecar text expected actual
+  if ! command -v sha512sum >/dev/null 2>&1; then
+    echo "[casbin-rc1] sha512sum is missing" >&2
+    exit 1
+  fi
+  sidecar="${archive}.sha512"
+  casbin_rc1_regular_file "$archive"
+  casbin_rc1_regular_file "$sidecar"
+  if ! text=$(cat -- "$sidecar"); then
+    echo "[casbin-rc1] cannot read ${sidecar}" >&2
+    exit 1
+  fi
+  text=${text%%$'\n'*}
+  expected=${text%%[[:space:]]*}
+  if [[ ! "$expected" =~ ^[0-9A-Fa-f]{128}$ ]]; then
+    echo "[casbin-rc1] checksum sidecar is not a SHA-512 digest: ${sidecar}" >&2
+    exit 1
+  fi
+  if ! actual=$(sha512sum -- "$archive"); then
+    echo "[casbin-rc1] sha512sum failed: ${archive}" >&2
+    exit 1
+  fi
+  actual=${actual%%[[:space:]]*}
+  if [[ ! "$actual" =~ ^[0-9A-Fa-f]{128}$ ]]; then
+    echo "[casbin-rc1] sha512sum did not return a SHA-512 digest: ${archive}" >&2
+    exit 1
+  fi
+  if [[ "${actual,,}" != "${expected,,}" ]]; then
+    echo "[casbin-rc1] SHA-512 mismatch: ${archive}" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_verify_discovered_checksums() {
+  local path=$1 base=$2 line
+  casbin_rc1_load_manifest "${path}/${base}" || return 1
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ -z "$line" ]] && continue
+    casbin_rc1_artifact_name_ok "$line"
+    casbin_rc1_verify_archive_sha512 "${path}/${line}"
+  done <<< "$casbin_rc1_manifest_body"
+}
+
 # Filename and binary checks use the same artifact directory as the pin
 # check. Generic structure validation hardcodes a different directory.
 casbin_rc1_validate_release_structure() {
@@ -794,7 +939,7 @@ casbin_rc1_validate_release_structure() {
     archive="${path}/${line}"
     casbin_rc1_regular_file "$archive"
     casbin_rc1_regular_file "${archive}.asc"
-    casbin_rc1_regular_file "${archive}.sha512"
+    casbin_rc1_verify_archive_sha512 "$archive"
   done <<< "$casbin_rc1_manifest_body"
   casbin_rc1_load_manifest "${path}/.discovered-bin-artifacts"
   while IFS= read -r line || [[ -n "${line:-}" ]]; do
@@ -1112,6 +1257,39 @@ casbin_rc1_rust() {
   fi
 }
 
+# The cached binary must resolve inside the prefix and report the pin.
+# A symlink to another install does not pass.
+casbin_rc1_cached_tool_ok() {
+  local path=$1 prefix=$2 version=$3 flag=$4 resolved line
+  if [[ -L "$prefix" || ! -d "$prefix" ]]; then
+    return 1
+  fi
+  prefix=$(cd "$prefix" && pwd -P) || return 1
+  [[ -e "$path" ]] || return 1
+  resolved=$(readlink -f "$path") || return 1
+  case "$resolved" in
+    "$prefix"/*) ;;
+    *) return 1 ;;
+  esac
+  if [[ -L "$resolved" || ! -f "$resolved" || ! -x "$resolved" ]]; then
+    return 1
+  fi
+  if [[ "$flag" == -v ]]; then
+    line=$("$resolved" -v 2>&1) || return 1
+  else
+    line=$("$resolved" --version 2>&1) || return 1
+  fi
+  casbin_rc1_version_token_eq "$line" "$version"
+}
+
+casbin_rc1_lua_bin_ok() {
+  casbin_rc1_cached_tool_ok "${1}/bin/lua" "$1" "5.4.9" -v
+}
+
+casbin_rc1_luarocks_bin_ok() {
+  casbin_rc1_cached_tool_ok "${1}/bin/luarocks" "$1" "3.12.2" --version
+}
+
 casbin_rc1_lua() {
   local prefix archive src cc rock pcre2_ok
   prefix="${CASBIN_RC1_ROOT}/lua-5.4.9"
@@ -1133,7 +1311,12 @@ casbin_rc1_lua() {
     casbin_rc1_stop_dnf "libpcre2 headers are missing, needed to build lrexlib-pcre2 for the Lua tests"
   fi
   mkdir -p "${CASBIN_RC1_ROOT}/src"
-  if [[ ! -x "${prefix}/bin/lua" ]]; then
+  if ! casbin_rc1_lua_bin_ok "$prefix"; then
+    if [[ -L "$prefix" ]]; then
+      rm -- "$prefix"
+    fi
+    rm -f -- "${prefix}/bin/lua"
+    mkdir -p -- "$prefix"
     archive="${CASBIN_RC1_ROOT}/src/lua-5.4.9.tar.gz"
     casbin_rc1_fetch "https://www.lua.org/ftp/lua-5.4.9.tar.gz" "$archive" sha256 \
       "2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6"
@@ -1143,7 +1326,8 @@ casbin_rc1_lua() {
     make -C "$src" linux CC="$cc"
     make -C "$src" install INSTALL_TOP="$prefix"
   fi
-  if [[ ! -x "${prefix}/bin/luarocks" ]]; then
+  if ! casbin_rc1_luarocks_bin_ok "$prefix"; then
+    rm -f -- "${prefix}/bin/luarocks"
     archive="${CASBIN_RC1_ROOT}/src/luarocks-3.12.2.tar.gz"
     casbin_rc1_fetch "https://luarocks.org/releases/luarocks-3.12.2.tar.gz" "$archive" sha256 \
       "b0e0c85205841ddd7be485f53d6125766d18a81d226588d2366931e9a1484492"
@@ -1156,6 +1340,10 @@ casbin_rc1_lua() {
       make
       make install
     )
+  fi
+  if ! casbin_rc1_lua_bin_ok "$prefix" || ! casbin_rc1_luarocks_bin_ok "$prefix"; then
+    echo "[casbin-rc1] Lua 5.4.9 or LuaRocks 3.12.2 is not the pinned install" >&2
+    exit 1
   fi
   export PATH="${prefix}/bin:${PATH}"
   # luacheck and busted are the claimed commands. busted-htest is the
@@ -1284,28 +1472,31 @@ casbin_rc1_elixir_short_ok() {
   [[ "$line" == "1.15.8" ]]
 }
 
-# A cache is complete only when elixir is 1.15.8 and bin/mix is a
-# regular executable inside that prefix. A missing mix must be
-# reinstalled, not borrowed from PATH.
-casbin_rc1_elixir_cache_ok() {
-  local elixir=$1 root mix
+# Both launchers must resolve to regular executables inside the prefix
+# before either one runs. An out-of-prefix link is a failed cache.
+casbin_rc1_elixir_resolved() {
+  local elixir=$1 name=$2 root resolved
   if [[ -L "$elixir" || ! -d "$elixir" ]]; then
     return 1
   fi
-  if [[ ! -x "${elixir}/bin/elixir" || ! -x "${elixir}/bin/mix" ]]; then
-    return 1
-  fi
-  if [[ -L "${elixir}/bin/mix" ]]; then
-    return 1
-  fi
-  casbin_rc1_elixir_short_ok "${elixir}/bin/elixir" || return 1
   root=$(cd "$elixir" && pwd -P) || return 1
-  mix=$(readlink -f "${elixir}/bin/mix") || return 1
-  case "$mix" in
+  [[ -e "${elixir}/bin/${name}" ]] || return 1
+  resolved=$(readlink -f "${elixir}/bin/${name}") || return 1
+  case "$resolved" in
     "$root"/*) ;;
     *) return 1 ;;
   esac
-  [[ -f "$mix" && -x "$mix" ]]
+  if [[ -L "$resolved" || ! -f "$resolved" || ! -x "$resolved" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$resolved"
+}
+
+casbin_rc1_elixir_cache_ok() {
+  local elixir=$1 elixir_bin mix_bin
+  elixir_bin=$(casbin_rc1_elixir_resolved "$elixir" elixir) || return 1
+  mix_bin=$(casbin_rc1_elixir_resolved "$elixir" mix) || return 1
+  casbin_rc1_elixir_short_ok "$elixir_bin"
 }
 
 # Elixir execs the command name erl. Point that name at the verified
@@ -1341,7 +1532,7 @@ casbin_rc1_otp_crypto_ok() {
 }
 
 casbin_rc1_elixir() {
-  local otp elixir jobs src launcher launcher_bin otp_root
+  local otp elixir jobs src launcher launcher_bin otp_root elixir_bin
   casbin_rc1_need tar unzip
   otp="${CASBIN_RC1_ROOT}/otp-26.2.5.9"
   elixir="${CASBIN_RC1_ROOT}/elixir-1.15.8"
@@ -1423,7 +1614,8 @@ casbin_rc1_elixir() {
     echo "[casbin-rc1] Elixir 1.15.8 cache has no pinned mix" >&2
     exit 1
   fi
-  CASBIN_RC1_MIX=$(readlink -f "${elixir}/bin/mix") || exit 1
+  CASBIN_RC1_MIX=$(casbin_rc1_elixir_resolved "$elixir" mix) || exit 1
+  elixir_bin=$(casbin_rc1_elixir_resolved "$elixir" elixir) || exit 1
   export CASBIN_RC1_MIX
   # Elixir's script execs the command name erl. The first PATH entry is
   # a link to the verified launcher, ahead of any cached erl.
@@ -1432,7 +1624,7 @@ casbin_rc1_elixir() {
     echo "[casbin-rc1] PATH erl is not the verified OTP launcher" >&2
     exit 1
   fi
-  if ! casbin_rc1_elixir_short_ok "${elixir}/bin/elixir"; then
+  if ! casbin_rc1_elixir_short_ok "$elixir_bin"; then
     echo "[casbin-rc1] elixir is not 1.15.8" >&2
     exit 1
   fi
