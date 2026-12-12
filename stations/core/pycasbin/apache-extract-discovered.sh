@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# Remove a previous PyCasbin extract, then run generic extract.
-# A directory whose name matches the archive is not that archive.
-# A failed extract removes the partial tree.
+# Unpack each discovered PyCasbin archive into an empty directory.
+# Check the unpack status and publish one directory per archive.
+# A failed unpack removes the partial tree. Generic extract is not used.
 set -euo pipefail
 IFS=$'\n\t'
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/casbin-rc1-tools.sh"
 casbin_rc1_require_name pycasbin
-casbin_rc1_clear_component_dir
-if ! bash "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../generic" && pwd)/apache-extract-discovered.sh"; then
-  casbin_rc1_clear_component_dir
-  exit 1
-fi
+casbin_rc1_extract_discovered

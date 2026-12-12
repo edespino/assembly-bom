@@ -119,14 +119,21 @@ casbin_rc1_manifest_file() {
   fi
 }
 
-casbin_rc1_artifact_name_ok() {
+casbin_rc1_name_is_safe() {
   local name=$1
   case "$name" in
     ""|*/|*..*|..|*' '*|*$'\n'*|*$'\t'*)
-      echo "[casbin-rc1] discovered artifact name is not a file name" >&2
-      exit 1
+      return 1
       ;;
   esac
+  return 0
+}
+
+casbin_rc1_artifact_name_ok() {
+  if ! casbin_rc1_name_is_safe "$1"; then
+    echo "[casbin-rc1] discovered artifact name is not a file name" >&2
+    exit 1
+  fi
 }
 
 casbin_rc1_artifacts_path() {
@@ -148,19 +155,38 @@ casbin_rc1_artifacts_path() {
   printf '%s\n' "${parts}/${dir}"
 }
 
-# Read one manifest here. A process substitution would drop a failed read
-# when the other manifest still has lines.
+# Read a whole manifest before any entry is accepted. A failed read is not
+# EOF, including a failure after a line that was already valid.
+casbin_rc1_load_manifest() {
+  local file=$1
+  casbin_rc1_manifest_file "$file"
+  if ! casbin_rc1_manifest_body=$(cat -- "$file"); then
+    echo "[casbin-rc1] cannot read ${file}" >&2
+    return 1
+  fi
+}
+
 casbin_rc1_take_manifest() {
   local path=$1 base=$2 file name
   file="${path}/${base}"
-  casbin_rc1_manifest_file "$file"
+  casbin_rc1_load_manifest "$file"
   while IFS= read -r name || [[ -n "${name:-}" ]]; do
     [[ -z "$name" ]] && continue
     casbin_rc1_artifact_name_ok "$name"
     casbin_rc1_regular_file "${path}/${name}"
     casbin_rc1_regular_file "${path}/${name}.asc"
     casbin_rc1_note_count=$((casbin_rc1_note_count + 1))
-  done < "$file"
+  done <<< "$casbin_rc1_manifest_body"
+}
+
+# Generic policy compares the signer only when SIGNING_KEY_ID is nonempty.
+# Require the pin here so an empty pin cannot reach that step.
+casbin_rc1_require_signer_pin() {
+  local pin=${SIGNING_KEY_ID:-}
+  if [[ ! "$pin" =~ ^([0-9A-Fa-f]{8}|[0-9A-Fa-f]{16})$ ]]; then
+    echo "[casbin-rc1] SIGNING_KEY_ID must be 8 or 16 hex characters" >&2
+    exit 1
+  fi
 }
 
 # Point generic key policy at the directory discover and extract share.
@@ -168,6 +194,7 @@ casbin_rc1_take_manifest() {
 # A signature in any other directory cannot satisfy this step.
 casbin_rc1_bind_discovered_signatures() {
   local path casbin_rc1_note_count=0
+  casbin_rc1_require_signer_pin
   path=$(casbin_rc1_artifacts_path)
   casbin_rc1_take_manifest "$path" ".discovered-src-artifacts"
   casbin_rc1_take_manifest "$path" ".discovered-bin-artifacts"
@@ -195,21 +222,22 @@ casbin_rc1_reset_child() {
   esac
   dest="${root}/${name}"
   if [[ -L "$dest" ]]; then
-    rm -- "$dest"
-    return 0
-  fi
-  if [[ -d "$dest" ]]; then
-    resolved=$(cd "$dest" && pwd -P) || exit 1
+    rm -- "$dest" || return 1
+  elif [[ -d "$dest" ]]; then
+    resolved=$(cd "$dest" && pwd -P) || return 1
     if [[ "$resolved" != "$dest" ]]; then
       echo "[casbin-rc1] directory escapes ${root}: ${name}" >&2
-      exit 1
+      return 1
     fi
-    rm -rf -- "$dest"
-    return 0
+    rm -rf -- "$dest" || return 1
+  elif [[ -e "$dest" ]]; then
+    rm -f -- "$dest" || return 1
   fi
-  if [[ -e "$dest" ]]; then
-    rm -f -- "$dest"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "[casbin-rc1] could not remove ${dest}" >&2
+    return 1
   fi
+  return 0
 }
 
 casbin_rc1_clear_component_dir() {
@@ -220,14 +248,24 @@ casbin_rc1_clear_component_dir() {
 }
 
 casbin_rc1_publish_tree() {
-  local root=$1 name=$2 staged=$3
+  local root=$1 name=$2 staged=$3 dest
   if [[ -L "$staged" || ! -d "$staged" ]]; then
     echo "[casbin-rc1] staged tree is not a directory" >&2
-    exit 1
+    return 1
   fi
-  casbin_rc1_reset_child "$root" "$name"
-  root=$(cd "$root" && pwd -P) || exit 1
-  mv -- "$staged" "${root}/${name}"
+  casbin_rc1_reset_child "$root" "$name" || return 1
+  root=$(cd "$root" && pwd -P) || return 1
+  dest="${root}/${name}"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "[casbin-rc1] destination still exists: ${dest}" >&2
+    return 1
+  fi
+  mv -- "$staged" "$dest" || return 1
+  if [[ -L "$dest" || ! -d "$dest" ]]; then
+    echo "[casbin-rc1] published tree is not a directory: ${dest}" >&2
+    return 1
+  fi
+  return 0
 }
 
 casbin_rc1_publish_file() {
@@ -242,19 +280,134 @@ casbin_rc1_publish_file() {
       exit 1
       ;;
   esac
-  casbin_rc1_reset_child "$root" "$dirname"
-  root=$(cd "$root" && pwd -P) || exit 1
-  mkdir -p "${root}/${dirname}"
+  casbin_rc1_reset_child "$root" "$dirname" || return 1
+  root=$(cd "$root" && pwd -P) || return 1
+  mkdir -p "${root}/${dirname}" || return 1
   dest="${root}/${dirname}/${filename}"
   if [[ -e "$dest" || -L "$dest" ]]; then
-    rm -f -- "$dest"
+    rm -f -- "$dest" || return 1
   fi
-  mv -- "$staged" "$dest"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "[casbin-rc1] destination still exists: ${dest}" >&2
+    return 1
+  fi
+  mv -- "$staged" "$dest" || return 1
+  return 0
 }
 
-# The release URL's last path component must carry the pinned version and
-# the pinned candidate. Each discovered source name must carry the version.
-# Generic structure validation is unchanged and still accepts any rcN.
+casbin_rc1_extract_abort() {
+  local stage=${1:-}
+  shift || true
+  if [[ $# -gt 0 ]]; then
+    echo "[casbin-rc1] $*" >&2
+  fi
+  if [[ -n "$stage" ]]; then
+    rm -rf -- "$stage" || true
+  fi
+  casbin_rc1_clear_component_dir || true
+  exit 1
+}
+
+casbin_rc1_unpack_one() {
+  local archive=$1 dest=$2
+  case "$archive" in
+    *.tar.gz|*.tgz)
+      tar -xzf "$archive" -C "$dest" || return 1
+      ;;
+    *.tar.bz2|*.tbz2)
+      tar -xjf "$archive" -C "$dest" || return 1
+      ;;
+    *.tar.xz|*.txz)
+      tar -xJf "$archive" -C "$dest" || return 1
+      ;;
+    *.zip)
+      unzip -q "$archive" -d "$dest" || return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+# Unpack one manifest into empty per-archive directories. A name that is
+# already present is a failure, not a skipped archive.
+casbin_rc1_extract_names() {
+  local path=$1 component_dir=$2 parts=$3 body=$4
+  local line archive stage listing top count links base name
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ -z "$line" ]] && continue
+    if ! casbin_rc1_name_is_safe "$line"; then
+      casbin_rc1_extract_abort "" "discovered artifact name is not a file name"
+    fi
+    archive="${path}/${line}"
+    if [[ -L "$archive" || ! -f "$archive" ]]; then
+      casbin_rc1_extract_abort "" "not a regular file: ${line}"
+    fi
+    stage=$(mktemp -d "${parts}/casbin-extract.XXXXXX") || casbin_rc1_extract_abort "" "cannot create a staging directory"
+    if ! casbin_rc1_unpack_one "$archive" "$stage"; then
+      casbin_rc1_extract_abort "$stage" "unpack failed: ${line}"
+    fi
+    if ! listing=$(find "$stage" -mindepth 1 -maxdepth 1 -print | sort); then
+      casbin_rc1_extract_abort "$stage" "cannot list ${line}"
+    fi
+    count=0
+    top=""
+    while IFS= read -r name; do
+      [[ -z "$name" ]] && continue
+      count=$((count + 1))
+      top=$name
+    done <<< "$listing"
+    if [[ "$count" -ne 1 || -z "$top" || -L "$top" || ! -d "$top" ]]; then
+      casbin_rc1_extract_abort "$stage" "archive does not contain one top directory: ${line}"
+    fi
+    if ! links=$(find "$top" -type l -print); then
+      casbin_rc1_extract_abort "$stage" "cannot search ${line} for symlinks"
+    fi
+    if [[ -n "$links" ]]; then
+      casbin_rc1_extract_abort "$stage" "archive contains a symlink: ${line}"
+    fi
+    base=$(basename -- "$top")
+    case "$base" in
+      ""|.|..|*/*|*' '*)
+        casbin_rc1_extract_abort "$stage" "archive root name is not one directory name: ${line}"
+        ;;
+    esac
+    if [[ -e "${component_dir}/${base}" || -L "${component_dir}/${base}" ]]; then
+      casbin_rc1_extract_abort "$stage" "extract directory already exists: ${base}"
+    fi
+    if ! mv -- "$top" "${component_dir}/${base}"; then
+      casbin_rc1_extract_abort "$stage" "cannot publish ${base}"
+    fi
+    rm -rf -- "$stage" || casbin_rc1_extract_abort "" "cannot remove staging directory"
+  done <<< "$body"
+}
+
+casbin_rc1_extract_discovered() {
+  local path parts component_dir src_body bin_body line src_count=0
+  path=$(casbin_rc1_artifacts_path)
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  component_dir="${parts}/${NAME}"
+  casbin_rc1_clear_component_dir || casbin_rc1_extract_abort "" "cannot remove a previous extract"
+  mkdir -p -- "$component_dir" || casbin_rc1_extract_abort "" "cannot create the extract directory"
+  casbin_rc1_load_manifest "${path}/.discovered-src-artifacts" || casbin_rc1_extract_abort "" "cannot read the source manifest"
+  src_body=$casbin_rc1_manifest_body
+  casbin_rc1_load_manifest "${path}/.discovered-bin-artifacts" || casbin_rc1_extract_abort "" "cannot read the binary manifest"
+  bin_body=$casbin_rc1_manifest_body
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ -z "$line" ]] && continue
+    src_count=$((src_count + 1))
+  done <<< "$src_body"
+  if [[ "$src_count" -lt 1 ]]; then
+    casbin_rc1_extract_abort "" "discovery manifests list no source artifacts"
+  fi
+  casbin_rc1_extract_names "$path" "$component_dir" "$parts" "$src_body"
+  casbin_rc1_extract_names "$path" "$component_dir" "$parts" "$bin_body"
+}
+
+# The release URL path must carry the pinned version as a complete dotted
+# token. The URL basename must carry the pinned candidate. A dot is not a
+# token boundary: 2.9.0 does not match 2.9.0.1 or 1.2.9.0.
 casbin_rc1_token_in() {
   local text=$1 token=$2 escaped re
   escaped=$(printf '%s' "$token" | sed 's/\./\\./g')
@@ -262,8 +415,20 @@ casbin_rc1_token_in() {
   [[ "$text" =~ $re ]]
 }
 
+casbin_rc1_version_token_eq() {
+  local text=$1 version=$2 token found=0 listing
+  listing=$(printf '%s\n' "$text" | grep -oE '[0-9]+(\.[0-9]+)+' || true)
+  while IFS= read -r token; do
+    [[ -z "$token" ]] && continue
+    if [[ "$token" == "$version" ]]; then
+      found=1
+    fi
+  done <<< "$listing"
+  [[ "$found" -eq 1 ]]
+}
+
 casbin_rc1_require_release_pins() {
-  local version candidate url base path file name count=0
+  local version candidate url path base file line count=0
   version=${RELEASE_VERSION:-}
   candidate=${RELEASE_CANDIDATE:-}
   url=${RELEASE_URL:-}
@@ -283,10 +448,13 @@ casbin_rc1_require_release_pins() {
     echo "[casbin-rc1] RELEASE_URL is empty" >&2
     exit 1
   fi
-  base=${url%%\?*}
-  base=${base%/}
+  path=${url%%\?*}
+  path=${path%%#*}
+  base=${path%/}
   base=${base##*/}
-  if ! casbin_rc1_token_in "$base" "$version"; then
+  path=${path#*://}
+  path=${path#*/}
+  if ! casbin_rc1_version_token_eq "$path" "$version"; then
     echo "[casbin-rc1] release URL does not carry ${version}" >&2
     exit 1
   fi
@@ -296,20 +464,57 @@ casbin_rc1_require_release_pins() {
   fi
   path=$(casbin_rc1_artifacts_path)
   file="${path}/.discovered-src-artifacts"
-  casbin_rc1_manifest_file "$file"
-  while IFS= read -r name || [[ -n "${name:-}" ]]; do
-    [[ -z "$name" ]] && continue
-    casbin_rc1_artifact_name_ok "$name"
-    if ! casbin_rc1_token_in "$name" "$version"; then
-      echo "[casbin-rc1] source name does not carry ${version}: ${name}" >&2
+  casbin_rc1_load_manifest "$file"
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ -z "$line" ]] && continue
+    casbin_rc1_artifact_name_ok "$line"
+    if ! casbin_rc1_version_token_eq "$line" "$version"; then
+      echo "[casbin-rc1] source name does not carry ${version}: ${line}" >&2
       exit 1
     fi
     count=$((count + 1))
-  done < "$file"
+  done <<< "$casbin_rc1_manifest_body"
   if [[ "$count" -lt 1 ]]; then
     echo "[casbin-rc1] discovery manifests list no source artifacts" >&2
     exit 1
   fi
+}
+
+# Filename and binary checks use the same artifact directory as the pin
+# check. Generic structure validation hardcodes a different directory.
+casbin_rc1_validate_release_structure() {
+  local path line archive incubator=0
+  casbin_rc1_require_release_pins
+  path=$(casbin_rc1_artifacts_path)
+  if [[ "${RELEASE_URL:-}" == *"/incubator/"* || "${RELEASE_VERSION:-}" == *incubating* ]]; then
+    incubator=1
+  fi
+  casbin_rc1_load_manifest "${path}/.discovered-src-artifacts"
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ -z "$line" ]] && continue
+    casbin_rc1_artifact_name_ok "$line"
+    case "$line" in
+      *-src.*|*-source.*) ;;
+      *)
+        echo "[casbin-rc1] not a source artifact name: ${line}" >&2
+        exit 1
+        ;;
+    esac
+    if [[ "$incubator" -eq 1 && "$line" != *incubating* ]]; then
+      echo "[casbin-rc1] incubating source artifact must contain incubating: ${line}" >&2
+      exit 1
+    fi
+    archive="${path}/${line}"
+    casbin_rc1_regular_file "$archive"
+    casbin_rc1_regular_file "${archive}.asc"
+    casbin_rc1_regular_file "${archive}.sha512"
+  done <<< "$casbin_rc1_manifest_body"
+  casbin_rc1_load_manifest "${path}/.discovered-bin-artifacts"
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ -z "$line" ]] && continue
+    echo "[casbin-rc1] unexpected binary artifact: ${line}" >&2
+    exit 1
+  done <<< "$casbin_rc1_manifest_body"
 }
 
 casbin_rc1_fetch() {
@@ -356,7 +561,17 @@ casbin_rc1_pinned_file() {
 
 casbin_rc1_tar_member() {
   local archive=$1 pattern=$2 member
-  member=$(set -o pipefail; tar -tzf "$archive" | awk -v p="$pattern" '$0 ~ p { print; exit }') || return 1
+  # Read the listing to EOF. Leaving awk at the first match delivers
+  # SIGPIPE to tar, and pipefail then reports a member that was found.
+  if ! member=$(
+    set -o pipefail
+    tar -tzf "$archive" | awk -v p="$pattern" '
+      $0 ~ p && hit == 0 { seen = $0; hit = 1 }
+      END { if (hit == 0) exit 1; print seen }
+    '
+  ); then
+    return 1
+  fi
   [[ -n "$member" ]] || return 1
   printf '%s\n' "$member"
 }
@@ -510,10 +725,21 @@ casbin_rc1_rat_jar() {
 # Resolve bin/python3 under the install prefix before executing it.
 # A cache hit that points outside the prefix is not Python 3.12 from this install.
 casbin_rc1_python_prefix_ok() {
-  local py prefix resolved
-  py="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
-  [[ -d "${CASBIN_RC1_ROOT}/python-3.12" ]] || return 1
-  prefix=$(cd "${CASBIN_RC1_ROOT}/python-3.12" && pwd -P) || return 1
+  local py prefix resolved root install
+  [[ -d "${CASBIN_RC1_ROOT}" ]] || return 1
+  root=$(cd "${CASBIN_RC1_ROOT}" && pwd -P) || return 1
+  install="${root}/python-3.12"
+  # A directory symlink is not this install. Do not resolve it and do not
+  # run the interpreter that lives on the other side.
+  if [[ -L "$install" ]]; then
+    return 1
+  fi
+  [[ -d "$install" ]] || return 1
+  prefix=$(cd "$install" && pwd -P) || return 1
+  if [[ "$prefix" != "$install" ]]; then
+    return 1
+  fi
+  py="${install}/bin/python3"
   [[ -e "$py" ]] || return 1
   resolved=$(readlink -f "$py") || return 1
   case "$resolved" in
@@ -564,8 +790,10 @@ casbin_rc1_python() {
     echo "[casbin-rc1] Python bin/python3 is not an executable file" >&2
     exit 1
   fi
-  rm -rf "${CASBIN_RC1_ROOT}/python-3.12"
-  mv "$prefix" "${CASBIN_RC1_ROOT}/python-3.12"
+  casbin_rc1_publish_tree "${CASBIN_RC1_ROOT}" "python-3.12" "$prefix" || {
+    rm -rf "${CASBIN_RC1_ROOT}/python-3.12.tmp"
+    exit 1
+  }
   rm -rf "${CASBIN_RC1_ROOT}/python-3.12.tmp"
   if ! casbin_rc1_python_prefix_ok; then
     echo "[casbin-rc1] Python 3.12 is not executable after install" >&2
@@ -654,6 +882,33 @@ casbin_rc1_lua() {
   done
 }
 
+casbin_rc1_otp_version_ok() {
+  local root=$1 verfile ver
+  verfile="${root}/releases/OTP_VERSION"
+  if [[ -L "$verfile" || ! -f "$verfile" ]]; then
+    return 1
+  fi
+  if ! ver=$(cat -- "$verfile"); then
+    return 1
+  fi
+  ver=${ver//$'\r'/}
+  ver="${ver#"${ver%%[![:space:]]*}"}"
+  ver="${ver%"${ver##*[![:space:]]}"}"
+  [[ "$ver" == "26.2.5.9" ]]
+}
+
+casbin_rc1_elixir_short_ok() {
+  local bin=$1 line
+  [[ -x "$bin" ]] || return 1
+  if ! line=$("$bin" --short-version); then
+    return 1
+  fi
+  line=${line//$'\r'/}
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  [[ "$line" == "1.15.8" ]]
+}
+
 # Prints nothing and returns 0 when this OTP's crypto NIF links OpenSSL 3
 # and the ssl application starts. A prebuilt that needs libcrypto.so.1.1 fails.
 casbin_rc1_otp_crypto_ok() {
@@ -670,14 +925,14 @@ casbin_rc1_otp_crypto_ok() {
 }
 
 casbin_rc1_elixir() {
-  local otp elixir line jobs src
+  local otp elixir jobs src
   casbin_rc1_need tar unzip
   otp="${CASBIN_RC1_ROOT}/otp-26.2.5.9"
   elixir="${CASBIN_RC1_ROOT}/elixir-1.15.8"
   # The hex.pm Ubuntu 20.04 prebuilt has no bin/erl until Install, and its
   # crypto NIF needs libcrypto.so.1.1. Build the same OTP version from the
   # upstream source so it links the image OpenSSL.
-  if [[ ! -x "${otp}/bin/erl" ]] || ! casbin_rc1_otp_crypto_ok "$otp"; then
+  if [[ ! -x "${otp}/bin/erl" ]] || ! casbin_rc1_otp_version_ok "$otp" || ! casbin_rc1_otp_crypto_ok "$otp"; then
     if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
       casbin_rc1_stop_dnf "missing cc and gcc, needed to build OTP 26.2.5.9"
     fi
@@ -712,12 +967,17 @@ casbin_rc1_elixir() {
       echo "[casbin-rc1] OTP 26.2.5.9 did not install bin/erl" >&2
       exit 1
     fi
-    if ! casbin_rc1_otp_crypto_ok "$otp"; then
-      echo "[casbin-rc1] OTP crypto or TLS check failed" >&2
-      exit 1
-    fi
   fi
-  if [[ ! -x "${elixir}/bin/elixir" ]]; then
+  if ! casbin_rc1_otp_version_ok "$otp"; then
+    echo "[casbin-rc1] OTP version is not 26.2.5.9" >&2
+    exit 1
+  fi
+  if ! casbin_rc1_otp_crypto_ok "$otp"; then
+    echo "[casbin-rc1] OTP crypto or TLS check failed" >&2
+    exit 1
+  fi
+  export PATH="${otp}/bin:${PATH}"
+  if [[ ! -x "${elixir}/bin/elixir" ]] || ! casbin_rc1_elixir_short_ok "${elixir}/bin/elixir"; then
     casbin_rc1_fetch \
       "https://github.com/elixir-lang/elixir/releases/download/v1.15.8/elixir-otp-26.zip" \
       "${CASBIN_RC1_ROOT}/src/elixir-otp-26.zip" sha256 \
@@ -731,14 +991,10 @@ casbin_rc1_elixir() {
     exit 1
   fi
   export PATH="${elixir}/bin:${otp}/bin:${PATH}"
-  line=$(elixir --short-version)
-  case "$line" in
-    1.15.*) ;;
-    *)
-      echo "[casbin-rc1] elixir ${line} does not satisfy ~> 1.15" >&2
-      exit 1
-      ;;
-  esac
+  if ! casbin_rc1_elixir_short_ok "${elixir}/bin/elixir"; then
+    echo "[casbin-rc1] elixir is not 1.15.8" >&2
+    exit 1
+  fi
 }
 
 casbin_rc1_conformance() {
@@ -775,8 +1031,10 @@ casbin_rc1_conformance() {
 }
 
 # Split a RAT report into classified paths and unbound B marks.
-# A legend line "B Binary file" is not a path. A B mark with no path
-# before it is unbound. The caller compares the path count with Binaries.
+# A B mark binds only to the immediately preceding path record.
+# A blank line, a summary line, the legend "B Binary file", or another
+# classification clears that path. The caller compares the path count
+# with Binaries.
 casbin_rc1_rat_split_binaries() {
   local report=$1 path_file=$2 unbound_file=$3
   : > "$path_file"
@@ -785,7 +1043,7 @@ casbin_rc1_rat_split_binaries() {
     {
       line=$0
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-      if (line == "") next
+      if (line == "") { pending=""; next }
       if (line ~ /^B[[:space:]]+/) {
         rest=line
         sub(/^B[[:space:]]+/, "", rest)
@@ -795,8 +1053,8 @@ casbin_rc1_rat_split_binaries() {
         pending=""
         next
       }
-      if (line ~ /^(Notes|Binaries|Archives|Standards|Unapproved|Unknown):/) next
-      if (line ~ /^(S|N|AL|!|\?)[[:space:]]/) next
+      if (line ~ /^(Notes|Binaries|Archives|Standards|Unapproved|Unknown):/) { pending=""; next }
+      if (line ~ /^(S|N|AL|!|\?)[[:space:]]/) { pending=""; next }
       pending=line
     }
   ' "$report"

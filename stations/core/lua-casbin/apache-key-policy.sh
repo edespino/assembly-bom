@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Bind generic key policy to the artifact directory discover and extract
-# use for lua-casbin. Every discovery manifest entry must have its archive
+# use for lua-casbin. The signer pin must be 8 or 16 hex characters before
+# generic policy runs. Every discovery manifest entry must have its archive
 # and signature there. Other directories are not a pass.
 set -euo pipefail
 IFS=$'\n\t'
