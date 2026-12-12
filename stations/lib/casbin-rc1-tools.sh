@@ -220,8 +220,31 @@ casbin_rc1_artifacts_path() {
 # that filename is already present. Remove the artifact directory so
 # the next discovery writes all three together. Later stations read
 # this same path.
+# The extract directory is $PARTS_DIR/$NAME. An artifact directory of
+# that same path is removed when extract clears the component, which
+# drops the verified downloads. Reject the overlap before any removal.
+casbin_rc1_reject_artifact_overlap() {
+  local parts art comp resolved_art resolved_comp
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  art=$(casbin_rc1_artifacts_path)
+  comp="${parts}/${NAME}"
+  if [[ "$art" == "$comp" || "$art" == "$comp"/* || "$comp" == "$art"/* ]]; then
+    echo "[casbin-rc1] artifact directory overlaps the extract directory" >&2
+    exit 1
+  fi
+  if [[ -d "$art" && ! -L "$art" && -d "$comp" && ! -L "$comp" ]]; then
+    resolved_art=$(cd "$art" && pwd -P) || exit 1
+    resolved_comp=$(cd "$comp" && pwd -P) || exit 1
+    if [[ "$resolved_art" == "$resolved_comp" || "$resolved_art" == "$resolved_comp"/* || "$resolved_comp" == "$resolved_art"/* ]]; then
+      echo "[casbin-rc1] artifact directory overlaps the extract directory" >&2
+      exit 1
+    fi
+  fi
+}
+
 casbin_rc1_clear_artifact_dir() {
   local path parts resolved
+  casbin_rc1_reject_artifact_overlap
   path=$(casbin_rc1_artifacts_path)
   parts="${PARTS_DIR:-$HOME/bom-parts}"
   mkdir -p -- "$parts" || {
@@ -482,6 +505,7 @@ casbin_rc1_extract_names() {
 
 casbin_rc1_extract_discovered() {
   local path parts component_dir src_body bin_body line src_count=0
+  casbin_rc1_reject_artifact_overlap
   path=$(casbin_rc1_artifacts_path)
   parts="${PARTS_DIR:-$HOME/bom-parts}"
   component_dir="${parts}/${NAME}"
@@ -534,11 +558,16 @@ casbin_rc1_token_in() {
   [[ "$text" =~ $re ]]
 }
 
+# The dotted token must stand alone. A letter glued to either side is
+# not a match, and a longer dotted token is not a match: 2.9.0 does
+# not match a2.9.0, 2.9.0b, 2.9.0.1, or 1.2.9.0.
 casbin_rc1_version_token_eq() {
   local text=$1 version=$2 token found=0 listing
-  listing=$(printf '%s\n' "$text" | grep -oE '[0-9]+(\.[0-9]+)+' || true)
+  listing=$(printf '%s\n' "$text" | grep -oE '(^|[^0-9A-Za-z])[0-9]+(\.[0-9]+)+([^0-9A-Za-z]|$)' || true)
   while IFS= read -r token; do
     [[ -z "$token" ]] && continue
+    token=${token##[^0-9]}
+    token=${token%%[^0-9]}
     if [[ "$token" == "$version" ]]; then
       found=1
     fi
@@ -1035,6 +1064,27 @@ casbin_rc1_otp_version_ok() {
   [[ "$ver" == "$want" ]]
 }
 
+# The version file and the VM that bin/erl starts must be the same
+# install. code:root_dir() has to be this prefix's lib/erlang.
+casbin_rc1_otp_runtime_ok() {
+  local root=$1 runtime got resolved
+  casbin_rc1_otp_version_ok "$root" || return 1
+  root=$(cd "$root" && pwd -P) || return 1
+  if [[ -L "${root}/bin/erl" || ! -x "${root}/bin/erl" ]]; then
+    return 1
+  fi
+  runtime="${root}/lib/erlang"
+  if ! got=$("${root}/bin/erl" -noshell -eval 'io:format("~s",[code:root_dir()]), halt(0).'); then
+    return 1
+  fi
+  got=${got//$'\r'/}
+  got="${got#"${got%%[![:space:]]*}"}"
+  got="${got%"${got##*[![:space:]]}"}"
+  [[ -n "$got" && -d "$got" && ! -L "$got" ]] || return 1
+  resolved=$(cd "$got" && pwd -P) || return 1
+  [[ "$resolved" == "$runtime" ]]
+}
+
 casbin_rc1_elixir_short_ok() {
   local bin=$1 line
   [[ -x "$bin" ]] || return 1
@@ -1070,7 +1120,7 @@ casbin_rc1_elixir() {
   # The hex.pm Ubuntu 20.04 prebuilt has no bin/erl until Install, and its
   # crypto NIF needs libcrypto.so.1.1. Build the same OTP version from the
   # upstream source so it links the image OpenSSL.
-  if [[ ! -x "${otp}/bin/erl" ]] || ! casbin_rc1_otp_version_ok "$otp" || ! casbin_rc1_otp_crypto_ok "$otp"; then
+  if [[ ! -x "${otp}/bin/erl" ]] || ! casbin_rc1_otp_runtime_ok "$otp" || ! casbin_rc1_otp_crypto_ok "$otp"; then
     if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
       casbin_rc1_stop_dnf "missing cc and gcc, needed to build OTP 26.2.5.9"
     fi
@@ -1106,8 +1156,8 @@ casbin_rc1_elixir() {
       exit 1
     fi
   fi
-  if ! casbin_rc1_otp_version_ok "$otp"; then
-    echo "[casbin-rc1] OTP version is not 26.2.5.9" >&2
+  if ! casbin_rc1_otp_runtime_ok "$otp"; then
+    echo "[casbin-rc1] OTP runtime is not 26.2.5.9 at the install root" >&2
     exit 1
   fi
   if ! casbin_rc1_otp_crypto_ok "$otp"; then
