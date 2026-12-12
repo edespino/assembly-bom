@@ -882,10 +882,30 @@ casbin_rc1_lua() {
   done
 }
 
+# configure --prefix and make install place the runtime at
+# $root/lib/erlang. The full version is
+# releases/<otp_release>/OTP_VERSION under that root.
+# otp_release for 26.2.5.9 is 26. $root/releases/OTP_VERSION is not
+# the installed file.
 casbin_rc1_otp_version_ok() {
-  local root=$1 verfile ver
-  verfile="${root}/releases/OTP_VERSION"
+  local root=$1 want=26.2.5.9 rel runtime verfile ver resolved
+  rel=${want%%.*}
+  [[ -d "$root" ]] || return 1
+  root=$(cd "$root" && pwd -P) || return 1
+  runtime="${root}/lib/erlang"
+  if [[ -L "$runtime" || ! -d "$runtime" ]]; then
+    return 1
+  fi
+  resolved=$(cd "$runtime" && pwd -P) || return 1
+  if [[ "$resolved" != "$runtime" ]]; then
+    return 1
+  fi
+  verfile="${runtime}/releases/${rel}/OTP_VERSION"
   if [[ -L "$verfile" || ! -f "$verfile" ]]; then
+    return 1
+  fi
+  resolved=$(cd "$(dirname "$verfile")" && pwd -P) || return 1
+  if [[ "$resolved" != "${runtime}/releases/${rel}" ]]; then
     return 1
   fi
   if ! ver=$(cat -- "$verfile"); then
@@ -894,7 +914,7 @@ casbin_rc1_otp_version_ok() {
   ver=${ver//$'\r'/}
   ver="${ver#"${ver%%[![:space:]]*}"}"
   ver="${ver%"${ver##*[![:space:]]}"}"
-  [[ "$ver" == "26.2.5.9" ]]
+  [[ "$ver" == "$want" ]]
 }
 
 casbin_rc1_elixir_short_ok() {
