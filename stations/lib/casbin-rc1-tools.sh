@@ -213,6 +213,12 @@ casbin_rc1_artifacts_path() {
       exit 1
       ;;
   esac
+  # Only this component's own artifact directory may be removed.
+  # review-output, stations, and another component's extract are not it.
+  if [[ "$dir" != "${NAME}-artifacts" ]]; then
+    echo "[casbin-rc1] artifact directory is not owned by ${NAME}" >&2
+    exit 1
+  fi
   printf '%s\n' "${parts}/${dir}"
 }
 
@@ -256,13 +262,13 @@ casbin_rc1_clear_artifact_dir() {
     rm -- "$path" || exit 1
   elif [[ -d "$path" ]]; then
     resolved=$(cd "$path" && pwd -P) || exit 1
-    case "$resolved" in
-      "$parts"/*) ;;
-      *)
-        echo "[casbin-rc1] artifact directory escapes ${parts}" >&2
-        exit 1
-        ;;
-    esac
+    # Remove only the owned directory itself. A different canonical
+    # path is an unrelated target, including one reached through a
+    # parent symlink.
+    if [[ "$resolved" != "${parts}/${NAME}-artifacts" ]]; then
+      echo "[casbin-rc1] artifact directory is not owned by ${NAME}" >&2
+      exit 1
+    fi
     rm -rf -- "$path" || exit 1
   elif [[ -e "$path" ]]; then
     rm -f -- "$path" || exit 1
@@ -558,20 +564,43 @@ casbin_rc1_token_in() {
   [[ "$text" =~ $re ]]
 }
 
-# Take each maximal dotted number, then compare it with the pin.
-# A dot does not end the number, so 2.9.0 is not taken from 1.2.9.0
-# or from 2.9.0.1b. A letter glued to either side is not a boundary.
+# Enumerate each maximal dotted number without consuming the character
+# that separates two of them. Then require a non-letter, non-digit,
+# non-dot neighbor on each side and exact equality with the pin.
+# 2.9.0 matches pycasbin-1.0-2.9.0-incubating-rc1. It does not match
+# a1.2.9.0, 2.9.0.1b, or a token glued to a letter.
 casbin_rc1_version_token_eq() {
-  local text=$1 version=$2 token found=0 listing
-  listing=$(printf '%s\n' "$text" | grep -oE '(^|[^0-9A-Za-z.])[0-9]+(\.[0-9]+)+($|[^0-9A-Za-z.])' || true)
-  while IFS= read -r token; do
-    [[ -z "$token" ]] && continue
-    token=${token##[^0-9]}
-    token=${token%%[^0-9]}
-    if [[ "$token" == "$version" ]]; then
-      found=1
+  local text=$1 version=$2 rest token head after prev next found=0
+  rest=$text
+  while [[ "$rest" =~ [0-9]+(\.[0-9]+)+ ]]; do
+    token=${BASH_REMATCH[0]}
+    [[ -n "$token" ]] || break
+    head=${rest%%"$token"*}
+    after=${rest#*"$token"}
+    if [[ "$after" == "$rest" ]]; then
+      break
     fi
-  done <<< "$listing"
+    prev=""
+    next=""
+    if [[ -n "$head" ]]; then
+      prev=${head: -1}
+    fi
+    if [[ -n "$after" ]]; then
+      next=${after:0:1}
+    fi
+    case "$prev" in
+      ""|[!0-9A-Za-z.])
+        case "$next" in
+          ""|[!0-9A-Za-z.])
+            if [[ "$token" == "$version" ]]; then
+              found=1
+            fi
+            ;;
+        esac
+        ;;
+    esac
+    rest=$after
+  done
   [[ "$found" -eq 1 ]]
 }
 
@@ -1035,10 +1064,27 @@ casbin_rc1_lua() {
 # otp_release for 26.2.5.9 is 26. $root/releases/OTP_VERSION is not
 # the installed file.
 casbin_rc1_otp_version_ok() {
-  local root=$1 want=26.2.5.9 rel runtime verfile ver resolved
+  local root=$1 want=26.2.5.9 rel runtime verfile ver resolved tool prefix
   rel=${want%%.*}
-  [[ -d "$root" ]] || return 1
+  # The prefix must be the real otp-26.2.5.9 child of the toolchain
+  # root. A symlink there is a different installation.
+  [[ -d "${CASBIN_RC1_ROOT:-}" ]] || return 1
+  tool=$(cd "${CASBIN_RC1_ROOT}" && pwd -P) || return 1
+  prefix="${tool}/otp-26.2.5.9"
+  if [[ -L "$prefix" || ! -d "$prefix" ]]; then
+    return 1
+  fi
+  resolved=$(cd "$prefix" && pwd -P) || return 1
+  if [[ "$resolved" != "$prefix" ]]; then
+    return 1
+  fi
+  if [[ -L "$root" || ! -d "$root" ]]; then
+    return 1
+  fi
   root=$(cd "$root" && pwd -P) || return 1
+  if [[ "$root" != "$prefix" ]]; then
+    return 1
+  fi
   runtime="${root}/lib/erlang"
   if [[ -L "$runtime" || ! -d "$runtime" ]]; then
     return 1
@@ -1085,6 +1131,16 @@ casbin_rc1_otp_launcher() {
     *) return 1 ;;
   esac
   printf '%s\n' "$target"
+}
+
+# PATH may list Elixir's bin before the OTP launcher. The erl that
+# command lookup finds must be the verified launcher, or Mix would
+# run a different VM than the crypto check.
+casbin_rc1_otp_path_ok() {
+  local launcher=$1 selected
+  selected=$(command -v erl) || return 1
+  selected=$(readlink -f "$selected") || return 1
+  [[ "$selected" == "$launcher" ]]
 }
 
 # The VM that the resolved launcher starts must report this runtime.
@@ -1217,6 +1273,12 @@ casbin_rc1_elixir() {
     exit 1
   fi
   export PATH="${elixir}/bin:${launcher_bin}:${otp}/bin:${PATH}"
+  # Mix runs whichever erl PATH finds. Elixir's bin is first, so a
+  # cached erl there must be the launcher that was just verified.
+  if ! casbin_rc1_otp_path_ok "$launcher"; then
+    echo "[casbin-rc1] PATH erl is not the verified OTP launcher" >&2
+    exit 1
+  fi
   if ! casbin_rc1_elixir_short_ok "${elixir}/bin/elixir"; then
     echo "[casbin-rc1] elixir is not 1.15.8" >&2
     exit 1
@@ -1257,10 +1319,9 @@ casbin_rc1_conformance() {
 }
 
 # The binary count is the one Binaries line in the Counters section.
-# The integer must follow that label. RAT 0.18 writes
-# "Binaries: 94    A count of binary files." A path that merely
-# contains the label, a second label later on the line, a missing
-# line, or two counter lines all fail.
+# The value is an unsigned integer, optionally followed by the RAT
+# description "A count of binary files." Another Binaries label on
+# that line, a missing line, or two counter lines all fail.
 casbin_rc1_rat_binary_counter() {
   local report=$1 line trimmed raw saw=0 value="" state=0
   while IFS= read -r line || [[ -n "${line:-}" ]]; do
@@ -1289,7 +1350,16 @@ casbin_rc1_rat_binary_counter() {
         raw=${trimmed#"Binaries:"}
         raw=${raw#"${raw%%[![:space:]]*}"}
         raw=${raw%"${raw##*[![:space:]]}"}
-        if [[ ! "$raw" =~ ^([0-9]+)([[:space:]].*)?$ ]]; then
+        # A second label on the same record is not a description.
+        # RAT 0.18 writes "94    A count of binary files."
+        if [[ "$raw" == *"Binaries:"* ]]; then
+          return 1
+        fi
+        if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+          :
+        elif [[ "$raw" =~ ^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]binary[[:space:]]files\.$ ]]; then
+          :
+        else
           return 1
         fi
         if [[ "$saw" -eq 1 ]]; then
