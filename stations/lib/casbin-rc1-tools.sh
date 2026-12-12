@@ -38,29 +38,66 @@ casbin_rc1_require_name() {
   fi
 }
 
-casbin_rc1_one_tree() {
-  local parts component_dir listing count dir
+# Source archives and reviewed trees are one to one. A dot-prefixed
+# directory is not a reviewed tree: category X, RAT, tag comparison,
+# and compliance skip those names. Zero hidden directories, and the
+# visible directory count equals the source manifest.
+casbin_rc1_require_reviewed_trees() {
+  local parts component_dir path listing dir base visible=0 hidden=0 src_count=0 line
   parts="${PARTS_DIR:-$HOME/bom-parts}"
   component_dir="${parts}/${NAME}"
   if [[ ! -d "$component_dir" ]]; then
     echo "[casbin-rc1] no extract directory for ${NAME}" >&2
-    exit 1
+    return 1
   fi
-  if ! listing=$(find "$component_dir" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | sort); then
+  path=$(casbin_rc1_artifacts_path)
+  casbin_rc1_load_manifest "${path}/.discovered-src-artifacts" || return 1
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    [[ -z "$line" ]] && continue
+    src_count=$((src_count + 1))
+  done <<< "$casbin_rc1_manifest_body"
+  if [[ "$src_count" -lt 1 ]]; then
+    echo "[casbin-rc1] discovery manifests list no source artifacts" >&2
+    return 1
+  fi
+  if ! listing=$(find "$component_dir" -mindepth 1 -maxdepth 1 -type d -print | sort); then
     echo "[casbin-rc1] find failed under ${component_dir}" >&2
-    exit 1
+    return 1
   fi
-  count=0
   TREE=""
   while IFS= read -r dir; do
     [[ -z "$dir" ]] && continue
-    count=$((count + 1))
-    TREE=$dir
+    base=$(basename -- "$dir")
+    case "$base" in
+      .*)
+        hidden=$((hidden + 1))
+        ;;
+      *)
+        visible=$((visible + 1))
+        TREE=$dir
+        ;;
+    esac
   done <<< "$listing"
-  if [[ "$count" -ne 1 ]]; then
-    echo "[casbin-rc1] expected one extracted tree, found ${count}" >&2
-    exit 1
+  if [[ "$hidden" -ne 0 ]]; then
+    echo "[casbin-rc1] dot-prefixed extract directory is not reviewed" >&2
+    TREE=""
+    return 1
   fi
+  if [[ "$visible" -ne "$src_count" ]]; then
+    echo "[casbin-rc1] source archives ${src_count} do not match reviewed trees ${visible}" >&2
+    TREE=""
+    return 1
+  fi
+  if [[ "$visible" -ne 1 ]]; then
+    echo "[casbin-rc1] expected one extracted tree, found ${visible}" >&2
+    TREE=""
+    return 1
+  fi
+  return 0
+}
+
+casbin_rc1_one_tree() {
+  casbin_rc1_require_reviewed_trees || exit 1
 }
 
 casbin_rc1_fresh_tree() {
@@ -119,14 +156,38 @@ casbin_rc1_manifest_file() {
   fi
 }
 
+# One file name. Any slash is rejected, not only a trailing slash.
+# "nested/archive.tar.gz" is not a manifest entry.
 casbin_rc1_name_is_safe() {
   local name=$1
   case "$name" in
-    ""|*/|*..*|..|*' '*|*$'\n'*|*$'\t'*)
+    ""|*/*|*..*|..|*' '*|*$'\n'*|*$'\t'*)
       return 1
       ;;
   esac
   return 0
+}
+
+# Generic key policy lists signatures with find -type f and does not
+# enter a symlinked directory. The archive and its .asc must be direct
+# regular files in that walk, or the manifest entry is not verified.
+casbin_rc1_require_listed_file() {
+  local path=$1 name=$2 listed entry base found=0
+  if ! listed=$(find "$path" -mindepth 1 -maxdepth 1 -type f -print); then
+    echo "[casbin-rc1] cannot list ${path}" >&2
+    exit 1
+  fi
+  while IFS= read -r entry || [[ -n "${entry:-}" ]]; do
+    [[ -z "$entry" ]] && continue
+    base=${entry##*/}
+    if [[ "$base" == "$name" ]]; then
+      found=1
+    fi
+  done <<< "$listed"
+  if [[ "$found" -ne 1 ]]; then
+    echo "[casbin-rc1] manifest file is outside the key policy walk: ${name}" >&2
+    exit 1
+  fi
 }
 
 casbin_rc1_artifact_name_ok() {
@@ -155,6 +216,40 @@ casbin_rc1_artifacts_path() {
   printf '%s\n' "${parts}/${dir}"
 }
 
+# Generic discover reuses an archive, a signature, or a checksum when
+# that filename is already present. Remove the artifact directory so
+# the next discovery writes all three together. Later stations read
+# this same path.
+casbin_rc1_clear_artifact_dir() {
+  local path parts resolved
+  path=$(casbin_rc1_artifacts_path)
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  mkdir -p -- "$parts" || {
+    echo "[casbin-rc1] cannot create ${parts}" >&2
+    exit 1
+  }
+  parts=$(cd "$parts" && pwd -P) || exit 1
+  if [[ -L "$path" ]]; then
+    rm -- "$path" || exit 1
+  elif [[ -d "$path" ]]; then
+    resolved=$(cd "$path" && pwd -P) || exit 1
+    case "$resolved" in
+      "$parts"/*) ;;
+      *)
+        echo "[casbin-rc1] artifact directory escapes ${parts}" >&2
+        exit 1
+        ;;
+    esac
+    rm -rf -- "$path" || exit 1
+  elif [[ -e "$path" ]]; then
+    rm -f -- "$path" || exit 1
+  fi
+  if [[ -e "$path" || -L "$path" ]]; then
+    echo "[casbin-rc1] artifact directory still exists: ${path}" >&2
+    exit 1
+  fi
+}
+
 # Read a whole manifest before any entry is accepted. A failed read is not
 # EOF, including a failure after a line that was already valid.
 casbin_rc1_load_manifest() {
@@ -175,6 +270,8 @@ casbin_rc1_take_manifest() {
     casbin_rc1_artifact_name_ok "$name"
     casbin_rc1_regular_file "${path}/${name}"
     casbin_rc1_regular_file "${path}/${name}.asc"
+    casbin_rc1_require_listed_file "$path" "$name"
+    casbin_rc1_require_listed_file "$path" "${name}.asc"
     casbin_rc1_note_count=$((casbin_rc1_note_count + 1))
   done <<< "$casbin_rc1_manifest_body"
 }
@@ -369,7 +466,7 @@ casbin_rc1_extract_names() {
     fi
     base=$(basename -- "$top")
     case "$base" in
-      ""|.|..|*/*|*' '*)
+      ""|.|..|.*|*/*|*' '*)
         casbin_rc1_extract_abort "$stage" "archive root name is not one directory name: ${line}"
         ;;
     esac
@@ -403,11 +500,33 @@ casbin_rc1_extract_discovered() {
   fi
   casbin_rc1_extract_names "$path" "$component_dir" "$parts" "$src_body"
   casbin_rc1_extract_names "$path" "$component_dir" "$parts" "$bin_body"
+  casbin_rc1_require_reviewed_trees || casbin_rc1_extract_abort ""
 }
 
 # The release URL path must carry the pinned version as a complete dotted
-# token. The URL basename must carry the pinned candidate. A dot is not a
-# token boundary: 2.9.0 does not match 2.9.0.1 or 1.2.9.0.
+# token. The last path segment must carry the pinned candidate. A dot is
+# not a token boundary: 2.9.0 does not match 2.9.0.1 or 1.2.9.0.
+# The authority is not a path. A URL with no path fails.
+casbin_rc1_release_url_path() {
+  local url=$1 rest after path
+  rest=${url%%\?*}
+  rest=${rest%%#*}
+  case "$rest" in
+    *://*) ;;
+    *) return 1 ;;
+  esac
+  after=${rest#*://}
+  case "$after" in
+    */*) path=${after#*/} ;;
+    *) return 1 ;;
+  esac
+  while [[ "$path" == */ ]]; do
+    path=${path%/}
+  done
+  [[ -n "$path" ]] || return 1
+  printf '%s\n' "$path"
+}
+
 casbin_rc1_token_in() {
   local text=$1 token=$2 escaped re
   escaped=$(printf '%s' "$token" | sed 's/\./\\./g')
@@ -448,12 +567,11 @@ casbin_rc1_require_release_pins() {
     echo "[casbin-rc1] RELEASE_URL is empty" >&2
     exit 1
   fi
-  path=${url%%\?*}
-  path=${path%%#*}
-  base=${path%/}
-  base=${base##*/}
-  path=${path#*://}
-  path=${path#*/}
+  if ! path=$(casbin_rc1_release_url_path "$url"); then
+    echo "[casbin-rc1] release URL has no path" >&2
+    exit 1
+  fi
+  base=${path##*/}
   if ! casbin_rc1_version_token_eq "$path" "$version"; then
     echo "[casbin-rc1] release URL does not carry ${version}" >&2
     exit 1
@@ -1050,16 +1168,49 @@ casbin_rc1_conformance() {
   fi
 }
 
+# A Binaries counter is a leading unsigned integer. RAT 0.18 writes
+# "Binaries: 94    A count of binary files." A missing line, a value
+# that does not start with an integer, digits glued to more text, or
+# two counters that disagree all fail.
+casbin_rc1_rat_binary_counter() {
+  local report=$1 line raw num saw=0 value=""
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    case "$line" in
+      *"Binaries:"*)
+        raw=${line##*Binaries:}
+        raw=${raw#"${raw%%[![:space:]]*}"}
+        raw=${raw%"${raw##*[![:space:]]}"}
+        if [[ ! "$raw" =~ ^([0-9]+)([[:space:]].*)?$ ]]; then
+          return 1
+        fi
+        num=${BASH_REMATCH[1]}
+        saw=1
+        if [[ -n "$value" && "$value" != "$num" ]]; then
+          return 1
+        fi
+        value=$num
+        ;;
+    esac
+  done < "$report"
+  if [[ "$saw" -ne 1 ]]; then
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
 # Split a RAT report into classified paths and unbound B marks.
-# A B mark binds only to the immediately preceding path record.
-# A blank line, a summary line, the legend "B Binary file", or another
-# classification clears that path. The caller compares the path count
-# with Binaries.
+# A path record is a slash-rooted path with no spaces. A header such
+# as Detail is not a path. A B mark binds to one such record or it is
+# unbound. A blank line, a summary line, the legend "B Binary file",
+# or another classification clears the pending path.
 casbin_rc1_rat_split_binaries() {
   local report=$1 path_file=$2 unbound_file=$3
   : > "$path_file"
   : > "$unbound_file"
   awk -v path_out="$path_file" -v unbound_out="$unbound_file" '
+    function is_path(s) {
+      return s ~ /^\// && s !~ /[[:space:]]/
+    }
     {
       line=$0
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
@@ -1068,20 +1219,21 @@ casbin_rc1_rat_split_binaries() {
         rest=line
         sub(/^B[[:space:]]+/, "", rest)
         if (rest == "Binary file") { pending=""; next }
-        if (pending == "") { print rest >> unbound_out; next }
+        if (!is_path(pending)) { print rest >> unbound_out; pending=""; next }
         print pending >> path_out
         pending=""
         next
       }
       if (line ~ /^(Notes|Binaries|Archives|Standards|Unapproved|Unknown):/) { pending=""; next }
       if (line ~ /^(S|N|AL|!|\?)[[:space:]]/) { pending=""; next }
-      pending=line
+      if (is_path(line)) pending=line
+      else pending=""
     }
   ' "$report"
 }
 
 casbin_rc1_rat_jar_scan() {
-  local report out_dir jar_rc=0 line notes=0 binaries=0 archives=0 standards=0 unapproved="" sum saw_binaries=0
+  local report out_dir jar_rc=0 line notes=0 binaries=0 archives=0 standards=0 unapproved="" sum binaries_ok=0
   local -a pipe=()
   casbin_rc1_one_tree
   casbin_rc1_fresh_tree
@@ -1121,7 +1273,6 @@ casbin_rc1_rat_jar_scan() {
   while IFS= read -r line; do
     case "$line" in
       *"Notes:"*) notes=${line##*Notes:}; notes=${notes//[[:space:]]/}; notes=${notes%%[^0-9]*} ;;
-      *"Binaries:"*) binaries=${line##*Binaries:}; binaries=${binaries//[[:space:]]/}; binaries=${binaries%%[^0-9]*}; saw_binaries=1 ;;
       *"Archives:"*) archives=${line##*Archives:}; archives=${archives//[[:space:]]/}; archives=${archives%%[^0-9]*} ;;
       *"Standards:"*) standards=${line##*Standards:}; standards=${standards//[[:space:]]/}; standards=${standards%%[^0-9]*} ;;
       *"Unapproved:"*) unapproved=${line##*Unapproved:}; unapproved=${unapproved//[[:space:]]/}; unapproved=${unapproved%%[^0-9]*} ;;
@@ -1130,6 +1281,11 @@ casbin_rc1_rat_jar_scan() {
   if [[ -z "$unapproved" ]]; then
     echo "[apache-rat] report has no Unapproved line" >&2
     exit 1
+  fi
+  if binaries=$(casbin_rc1_rat_binary_counter "$report"); then
+    binaries_ok=1
+  else
+    binaries=0
   fi
   sum=$((notes + binaries + archives + standards))
   echo "[apache-rat] Notes: ${notes}"
@@ -1153,16 +1309,15 @@ casbin_rc1_rat_jar_scan() {
   casbin_rc1_rat_split_binaries "$report" "$paths" "${paths}.unbound"
   path_count=$(grep -c . "$paths" || true)
   unbound_count=$(grep -c . "${paths}.unbound" || true)
-  if [[ "$saw_binaries" -ne 1 ]]; then
-    echo "[apache-rat] report has no Binaries line" >&2
+  if [[ "$binaries_ok" -ne 1 ]]; then
+    echo "[apache-rat] binary counter is missing or malformed" >&2
+    binary_exit=1
+  elif [[ "$path_count" -ne "$binaries" ]]; then
+    echo "[apache-rat] binary count ${binaries} does not match classified paths ${path_count}" >&2
     binary_exit=1
   fi
   if [[ "$unbound_count" -gt 0 ]]; then
     echo "[apache-rat] unbound binary mark" >&2
-    binary_exit=1
-  fi
-  if [[ "$path_count" -ne "$binaries" ]]; then
-    echo "[apache-rat] binary count ${binaries} does not match classified paths ${path_count}" >&2
     binary_exit=1
   fi
   while IFS= read -r path; do

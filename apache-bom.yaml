@@ -508,15 +508,24 @@ products:
         # PyCasbin and Casbin Rust have a core apache-rat.sh (RAT 0.18 jar).
         # Lua and Elixir have a core apache-rat.sh that runs generic RAT
         # with the pinned Java 17 and Maven 3.9.
+        # Each component has a core apache-discover-and-verify-release.sh.
+        # It removes the artifact directory, then runs generic discover.
+        # Generic discover keeps an archive, a signature, or a checksum
+        # when that filename is already present. Clearing the directory
+        # makes the three files one new set. Later stations read that
+        # same directory.
         # Each component has a core apache-key-policy.sh. It requires a
         # nonempty 8 or 16 hex signer pin, then every discovery manifest
-        # entry to have its archive and signature in the artifact directory
-        # extract will use, then runs generic key policy on that directory
-        # only.
+        # entry to have its archive and signature as direct regular files
+        # in the artifact directory extract will use, then runs generic
+        # key policy on that directory only. A manifest name that contains
+        # a slash is rejected.
         # Each component has a core apache-extract-discovered.sh. It unpacks
         # each discovered archive into an empty directory, checks the unpack
-        # status, and publishes one directory per archive. A failed unpack
-        # removes the partial tree. Generic extract is not used.
+        # status, and publishes one directory per archive. A root that
+        # starts with a dot is rejected. The published tree count must
+        # match the source manifest. A failed unpack removes the partial
+        # tree. Generic extract is not used.
         # Each component has a core apache-validate-release-structure.sh.
         # It checks the release URL and the discovered names in the artifact
         # directory this component uses. Generic structure validation is not
