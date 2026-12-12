@@ -156,8 +156,9 @@ casbin_rc1_manifest_file() {
   fi
 }
 
-# One file name. Any slash is rejected, not only a trailing slash.
-# "nested/archive.tar.gz" is not a manifest entry.
+# One URL path segment. A slash, a query, a fragment, or a curl glob
+# character is not a file name. "nested/archive.tar.gz" is not a
+# manifest entry.
 casbin_rc1_name_is_safe() {
   local name=$1
   case "$name" in
@@ -165,16 +166,20 @@ casbin_rc1_name_is_safe() {
       return 1
       ;;
   esac
-  return 0
+  [[ "$name" =~ ^[A-Za-z0-9._+-]+$ ]]
 }
 
 # Generic discover's directory listing keeps the href and passes it to
 # curl -o. A slash in that href writes outside the artifact directory.
 # A signature or checksum href is not an archive name.
 casbin_rc1_href_is_archive() {
-  local name=$1
-  case "$name" in
+  local name=${1,,}
+  local path=${name%%[?#]*}
+  case "$path" in
     *.asc|*.sha|*.sha256|*.sha512|*.md5|*.sha1) return 1 ;;
+  esac
+  case "$path" in
+    *.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.zip) return 0 ;;
   esac
   case "$name" in
     *.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.zip) return 0 ;;
@@ -182,31 +187,72 @@ casbin_rc1_href_is_archive() {
   return 1
 }
 
+# Href values from one anchor tag. Quoted and unquoted attributes
+# are both read. A tag with no href yields nothing.
+casbin_rc1_tag_hrefs() {
+  local tag=$1 matched after value
+  while [[ "$tag" =~ (^|[[:space:]])[Hh][Rr][Ee][Ff][[:space:]]*=[[:space:]]* ]]; do
+    matched=${BASH_REMATCH[0]}
+    after=${tag#*"$matched"}
+    if [[ "$after" == "$tag" ]]; then
+      return 1
+    fi
+    if [[ "$after" == \"* ]]; then
+      after=${after#\"}
+      value=${after%%\"*}
+      tag=${after#"$value"}
+      [[ "$tag" == \"* ]] && tag=${tag#\"}
+    elif [[ "$after" == \'* ]]; then
+      after=${after#\'}
+      value=${after%%\'*}
+      tag=${after#"$value"}
+      [[ "$tag" == \'* ]] && tag=${tag#\'}
+    else
+      value=${after%%[[:space:]>]*}
+      tag=${after#"$value"}
+    fi
+    printf '%s\n' "$value"
+  done
+}
+
+# Every anchor href in one listing body. Link tags are not anchors.
+casbin_rc1_listing_hrefs() {
+  local page=$1 rest tag href anchor_re
+  anchor_re='<[aA]([[:space:]][^>]*)?>'
+  rest=$page
+  while [[ "$rest" =~ $anchor_re ]]; do
+    tag=${BASH_REMATCH[0]}
+    if [[ "$rest" != *"$tag"* ]]; then
+      return 1
+    fi
+    rest=${rest#*"$tag"}
+    while IFS= read -r href || [[ -n "${href:-}" ]]; do
+      [[ -z "$href" ]] && continue
+      printf '%s\n' "$href"
+    done < <(casbin_rc1_tag_hrefs "$tag")
+  done
+}
+
 # The href is the file name. A directory prefix is not removed.
 # Prints ok when every archive href is one safe file name, or none
 # when the page has no archive href. An unsafe href fails.
 casbin_rc1_listing_page_ok() {
-  local page=$1 rest name saw=0
-  rest=$page
-  while [[ "$rest" == *'href="'* ]]; do
-    rest=${rest#*href=\"}
-    name=${rest%%\"*}
-    if [[ "$name" == "$rest" ]]; then
-      break
-    fi
-    rest=${rest#"$name"}
-    if [[ "$rest" == \"* ]]; then
-      rest=${rest#\"}
-    fi
-    if ! casbin_rc1_href_is_archive "$name"; then
+  local page=$1 hrefs href saw=0
+  if ! hrefs=$(casbin_rc1_listing_hrefs "$page"); then
+    echo "[casbin-rc1] listing anchors could not be read" >&2
+    return 1
+  fi
+  while IFS= read -r href || [[ -n "${href:-}" ]]; do
+    [[ -z "$href" ]] && continue
+    if ! casbin_rc1_href_is_archive "$href"; then
       continue
     fi
     saw=1
-    if ! casbin_rc1_name_is_safe "$name"; then
-      echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
+    if ! casbin_rc1_name_is_safe "$href"; then
+      echo "[casbin-rc1] listing entry is not a file name: ${href}" >&2
       return 1
     fi
-  done
+  done <<< "$hrefs"
   if [[ "$saw" -eq 1 ]]; then
     printf 'ok\n'
   else
@@ -218,7 +264,7 @@ casbin_rc1_listing_page_ok() {
 casbin_rc1_http_body_ok() {
   local url=$1 body
   if command -v curl >/dev/null 2>&1; then
-    body=$(curl -fsS --max-time 60 -- "$url") || {
+    body=$(curl -g -fsS --max-time 60 -- "$url") || {
       echo "[casbin-rc1] listing fetch failed: ${url}" >&2
       return 1
     }
@@ -236,27 +282,22 @@ casbin_rc1_http_body_ok() {
 
 # Names from one listing body. The href is kept as the file name.
 casbin_rc1_listing_names() {
-  local page=$1 rest name
-  rest=$page
-  while [[ "$rest" == *'href="'* ]]; do
-    rest=${rest#*href=\"}
-    name=${rest%%\"*}
-    if [[ "$name" == "$rest" ]]; then
-      break
-    fi
-    rest=${rest#"$name"}
-    if [[ "$rest" == \"* ]]; then
-      rest=${rest#\"}
-    fi
-    if ! casbin_rc1_href_is_archive "$name"; then
+  local page=$1 hrefs href
+  if ! hrefs=$(casbin_rc1_listing_hrefs "$page"); then
+    echo "[casbin-rc1] listing anchors could not be read" >&2
+    return 1
+  fi
+  while IFS= read -r href || [[ -n "${href:-}" ]]; do
+    [[ -z "$href" ]] && continue
+    if ! casbin_rc1_href_is_archive "$href"; then
       continue
     fi
-    if ! casbin_rc1_name_is_safe "$name"; then
-      echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
+    if ! casbin_rc1_name_is_safe "$href"; then
+      echo "[casbin-rc1] listing entry is not a file name: ${href}" >&2
       return 1
     fi
-    printf '%s\n' "$name"
-  done
+    printf '%s\n' "$href"
+  done <<< "$hrefs"
 }
 
 # The opened path is the owned artifact directory plus one file name.
@@ -287,7 +328,7 @@ casbin_rc1_download_name() {
   local url=$1 name=$2 dest
   dest=$(casbin_rc1_output_file "$name") || return 1
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 120 -o "$dest" -- "${url}/${name}" || return 1
+    curl -g -fsS --max-time 120 -o "$dest" -- "${url}/${name}" || return 1
   elif command -v wget >/dev/null 2>&1; then
     wget -q -O "$dest" -- "${url}/${name}" || return 1
   else
@@ -1293,20 +1334,21 @@ casbin_rc1_luarocks_bin_ok() {
   casbin_rc1_cached_tool_ok "${1}/bin/luarocks" "$1" "3.12.2" --version
 }
 
-# Publish a staged Lua tree only after both tools resolve inside it.
-# The live prefix is replaced by that tree. Removal goes through
-# reset_child, which unlinks a symlink and does not follow it.
+# Publish a staged Lua tree only after lua resolves inside it.
+# LuaRocks is installed afterwards, configured for this final prefix.
+# Removal goes through reset_child, which unlinks a symlink and does
+# not follow it.
 casbin_rc1_lua_publish_staged() {
   local root=$1 staged=$2 prefix
-  if ! casbin_rc1_lua_bin_ok "$staged" || ! casbin_rc1_luarocks_bin_ok "$staged"; then
+  if ! casbin_rc1_lua_bin_ok "$staged"; then
     echo "[casbin-rc1] staged Lua is not the pinned install" >&2
     return 1
   fi
   casbin_rc1_publish_tree "$root" "lua-5.4.9" "$staged" || return 1
   root=$(cd "$root" && pwd -P) || return 1
   prefix="${root}/lua-5.4.9"
-  if ! casbin_rc1_lua_bin_ok "$prefix" || ! casbin_rc1_luarocks_bin_ok "$prefix"; then
-    echo "[casbin-rc1] Lua 5.4.9 or LuaRocks 3.12.2 is not the pinned install" >&2
+  if ! casbin_rc1_lua_bin_ok "$prefix"; then
+    echo "[casbin-rc1] Lua 5.4.9 is not the pinned install" >&2
     return 1
   fi
 }
@@ -1366,18 +1408,24 @@ casbin_rc1_lua() {
     make -C "${src}/lua-5.4.9" linux CC="$cc"
     make -C "${src}/lua-5.4.9" install INSTALL_TOP="$stage"
     casbin_rc1_reset_child "$src" "lua-5.4.9" || exit 1
+    casbin_rc1_lua_publish_staged "$root" "$stage" || exit 1
+    prefix="${root}/lua-5.4.9"
+    # The launcher records the configure prefix. Configure for the
+    # published directory, not the stage that was just renamed away.
     casbin_rc1_reset_child "$src" "luarocks-3.12.2" || exit 1
     tar -xzf "${src}/luarocks-3.12.2.tar.gz" -C "$src"
     (
       cd "${src}/luarocks-3.12.2"
-      ./configure --prefix="$stage" --lua-version=5.4 \
-        --with-lua-bin="${stage}/bin" --with-lua-include="${stage}/include"
+      ./configure --prefix="$prefix" --lua-version=5.4 \
+        --with-lua-bin="${prefix}/bin" --with-lua-include="${prefix}/include"
       make
       make install
-    )
+    ) || exit 1
     casbin_rc1_reset_child "$src" "luarocks-3.12.2" || exit 1
-    casbin_rc1_lua_publish_staged "$root" "$stage" || exit 1
-    prefix="${root}/lua-5.4.9"
+    if ! casbin_rc1_luarocks_bin_ok "$prefix"; then
+      echo "[casbin-rc1] LuaRocks 3.12.2 is not the pinned install" >&2
+      exit 1
+    fi
   fi
   export PATH="${prefix}/bin:${PATH}"
   # luacheck and busted are the claimed commands. busted-htest is the
@@ -1755,6 +1803,66 @@ casbin_rc1_rat_binary_counter() {
   printf '%s\n' "$value"
 }
 
+# The unapproved count is the one Unapproved line in the Counters
+# section. A leading ! is the RAT overrun mark. A later detail path
+# is not a counter. A missing, malformed, or duplicate line fails.
+casbin_rc1_rat_unapproved_counter() {
+  local report=$1 line trimmed body raw saw=0 value="" state=0
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+    if [[ "$state" -eq 0 && "$trimmed" == "Counters" ]]; then
+      state=1
+      continue
+    fi
+    if [[ "$state" -eq 1 ]]; then
+      case "$trimmed" in
+        -----*) state=2 ;;
+        *) state=0 ;;
+      esac
+      continue
+    fi
+    if [[ "$state" -ne 2 ]]; then
+      continue
+    fi
+    if [[ -z "$trimmed" || "$trimmed" == -----* || "$trimmed" == \** ]]; then
+      state=0
+      continue
+    fi
+    body=$trimmed
+    if [[ "$body" == "!"* ]]; then
+      body=${body#"!"}
+      body=${body#"${body%%[![:space:]]*}"}
+    fi
+    case "$body" in
+      "Unapproved:"*)
+        raw=${body#"Unapproved:"}
+        raw=${raw#"${raw%%[![:space:]]*}"}
+        raw=${raw%"${raw##*[![:space:]]}"}
+        if [[ "$raw" == *"Unapproved:"* ]]; then
+          return 1
+        fi
+        if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+          :
+        elif [[ "$raw" =~ ^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]unapproved[[:space:]]licenses\.$ ]]; then
+          :
+        else
+          return 1
+        fi
+        if [[ "$saw" -eq 1 ]]; then
+          return 1
+        fi
+        saw=1
+        value=${BASH_REMATCH[1]}
+        ;;
+    esac
+  done < "$report"
+  if [[ "$saw" -ne 1 ]]; then
+    return 1
+  fi
+  printf '%s\n' "$value"
+}
+
 # Split a RAT report into classified paths and unbound B marks.
 # A path record is a slash-rooted path with no spaces. A header such
 # as Detail is not a path. A B mark binds to one such record or it is
@@ -1832,11 +1940,10 @@ casbin_rc1_rat_jar_scan() {
       *"Notes:"*) notes=${line##*Notes:}; notes=${notes//[[:space:]]/}; notes=${notes%%[^0-9]*} ;;
       *"Archives:"*) archives=${line##*Archives:}; archives=${archives//[[:space:]]/}; archives=${archives%%[^0-9]*} ;;
       *"Standards:"*) standards=${line##*Standards:}; standards=${standards//[[:space:]]/}; standards=${standards%%[^0-9]*} ;;
-      *"Unapproved:"*) unapproved=${line##*Unapproved:}; unapproved=${unapproved//[[:space:]]/}; unapproved=${unapproved%%[^0-9]*} ;;
     esac
   done < "$report"
-  if [[ -z "$unapproved" ]]; then
-    echo "[apache-rat] report has no Unapproved line" >&2
+  if ! unapproved=$(casbin_rc1_rat_unapproved_counter "$report"); then
+    echo "[apache-rat] Unapproved counter is missing or not one count" >&2
     exit 1
   fi
   if binaries=$(casbin_rc1_rat_binary_counter "$report"); then
