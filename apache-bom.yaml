@@ -512,6 +512,12 @@ products:
         # discovery manifest entry to have its archive and signature in the
         # artifact directory extract will use, then runs generic key policy
         # on that directory only.
+        # Each component has a core apache-extract-discovered.sh. It removes
+        # a previous extract, then runs generic extract. A directory name
+        # match is not a pass.
+        # Each component has a core apache-validate-release-structure.sh.
+        # The release URL must carry the pinned version and candidate, and
+        # each discovered source name must carry the pinned version.
         # Rust and Lua build.sh do not compile. The test step is the compile.
         - name: pycasbin
           env:

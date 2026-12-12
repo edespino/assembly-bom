@@ -99,11 +99,38 @@ casbin_rc1_verify() {
   fi
 }
 
-# Point generic key policy at the directory discover and extract share.
-# Every manifest entry needs its archive and its .asc in that directory.
-# A signature in any other directory cannot satisfy this step.
-casbin_rc1_bind_discovered_signatures() {
-  local parts dir path name count
+# A manifest or an archive pair must be a regular file. A symlink is not
+# a pass: generic key policy lists signatures with find -type f and skips
+# the link, then another regular signature in the directory can pass.
+casbin_rc1_regular_file() {
+  local file=$1
+  if [[ -L "$file" || ! -f "$file" ]]; then
+    echo "[casbin-rc1] not a regular file: ${file}" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_manifest_file() {
+  local file=$1
+  casbin_rc1_regular_file "$file"
+  if [[ ! -r "$file" ]]; then
+    echo "[casbin-rc1] discovery manifest cannot be read: ${file}" >&2
+    exit 1
+  fi
+}
+
+casbin_rc1_artifact_name_ok() {
+  local name=$1
+  case "$name" in
+    ""|*/|*..*|..|*' '*|*$'\n'*|*$'\t'*)
+      echo "[casbin-rc1] discovered artifact name is not a file name" >&2
+      exit 1
+      ;;
+  esac
+}
+
+casbin_rc1_artifacts_path() {
+  local parts dir
   parts="${PARTS_DIR:-$HOME/bom-parts}"
   dir="${ARTIFACTS_DIR:-${NAME}-artifacts}"
   case "$dir" in
@@ -118,35 +145,171 @@ casbin_rc1_bind_discovered_signatures() {
       exit 1
       ;;
   esac
-  path="${parts}/${dir}"
-  if [[ ! -f "$path/.discovered-src-artifacts" || ! -f "$path/.discovered-bin-artifacts" ]]; then
-    echo "[casbin-rc1] discovery manifests are missing in ${path}" >&2
-    exit 1
-  fi
-  count=0
+  printf '%s\n' "${parts}/${dir}"
+}
+
+# Read one manifest here. A process substitution would drop a failed read
+# when the other manifest still has lines.
+casbin_rc1_take_manifest() {
+  local path=$1 base=$2 file name
+  file="${path}/${base}"
+  casbin_rc1_manifest_file "$file"
   while IFS= read -r name || [[ -n "${name:-}" ]]; do
     [[ -z "$name" ]] && continue
-    case "$name" in
-      */*|..|*' '*)
-        echo "[casbin-rc1] discovered artifact name is not a file name" >&2
-        exit 1
-        ;;
-    esac
-    if [[ ! -f "$path/$name" ]]; then
-      echo "[casbin-rc1] discovered artifact is missing: ${name}" >&2
-      exit 1
-    fi
-    if [[ ! -f "$path/$name.asc" ]]; then
-      echo "[casbin-rc1] discovered artifact has no signature: ${name}" >&2
-      exit 1
-    fi
-    count=$((count + 1))
-  done < <(cat "$path/.discovered-src-artifacts" "$path/.discovered-bin-artifacts")
-  if [[ "$count" -lt 1 ]]; then
+    casbin_rc1_artifact_name_ok "$name"
+    casbin_rc1_regular_file "${path}/${name}"
+    casbin_rc1_regular_file "${path}/${name}.asc"
+    casbin_rc1_note_count=$((casbin_rc1_note_count + 1))
+  done < "$file"
+}
+
+# Point generic key policy at the directory discover and extract share.
+# Every manifest entry needs its archive and its .asc in that directory.
+# A signature in any other directory cannot satisfy this step.
+casbin_rc1_bind_discovered_signatures() {
+  local path casbin_rc1_note_count=0
+  path=$(casbin_rc1_artifacts_path)
+  casbin_rc1_take_manifest "$path" ".discovered-src-artifacts"
+  casbin_rc1_take_manifest "$path" ".discovered-bin-artifacts"
+  if [[ "$casbin_rc1_note_count" -lt 1 ]]; then
     echo "[casbin-rc1] discovery manifests list no artifacts" >&2
     exit 1
   fi
   export KEY_POLICY_DIRS="$path"
+}
+
+# Remove $root/$name. A symlink is unlinked and its target is left alone.
+# A directory is removed only when its canonical path is that child.
+casbin_rc1_reset_child() {
+  local root=$1 name=$2 dest resolved
+  [[ -d "$root" ]] || {
+    echo "[casbin-rc1] parent is not a directory: ${root}" >&2
+    exit 1
+  }
+  root=$(cd "$root" && pwd -P) || exit 1
+  case "$name" in
+    ""|/*|*/*|*..*|*' '*)
+      echo "[casbin-rc1] path is not one directory name" >&2
+      exit 1
+      ;;
+  esac
+  dest="${root}/${name}"
+  if [[ -L "$dest" ]]; then
+    rm -- "$dest"
+    return 0
+  fi
+  if [[ -d "$dest" ]]; then
+    resolved=$(cd "$dest" && pwd -P) || exit 1
+    if [[ "$resolved" != "$dest" ]]; then
+      echo "[casbin-rc1] directory escapes ${root}: ${name}" >&2
+      exit 1
+    fi
+    rm -rf -- "$dest"
+    return 0
+  fi
+  if [[ -e "$dest" ]]; then
+    rm -f -- "$dest"
+  fi
+}
+
+casbin_rc1_clear_component_dir() {
+  local parts
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  mkdir -p "$parts"
+  casbin_rc1_reset_child "$parts" "$NAME"
+}
+
+casbin_rc1_publish_tree() {
+  local root=$1 name=$2 staged=$3
+  if [[ -L "$staged" || ! -d "$staged" ]]; then
+    echo "[casbin-rc1] staged tree is not a directory" >&2
+    exit 1
+  fi
+  casbin_rc1_reset_child "$root" "$name"
+  root=$(cd "$root" && pwd -P) || exit 1
+  mv -- "$staged" "${root}/${name}"
+}
+
+casbin_rc1_publish_file() {
+  local root=$1 dirname=$2 filename=$3 staged=$4 dest
+  if [[ -L "$staged" || ! -f "$staged" ]]; then
+    echo "[casbin-rc1] staged file is not a regular file" >&2
+    exit 1
+  fi
+  case "$filename" in
+    ""|/*|*/*|*..*)
+      echo "[casbin-rc1] staged file name is not one file name" >&2
+      exit 1
+      ;;
+  esac
+  casbin_rc1_reset_child "$root" "$dirname"
+  root=$(cd "$root" && pwd -P) || exit 1
+  mkdir -p "${root}/${dirname}"
+  dest="${root}/${dirname}/${filename}"
+  if [[ -e "$dest" || -L "$dest" ]]; then
+    rm -f -- "$dest"
+  fi
+  mv -- "$staged" "$dest"
+}
+
+# The release URL's last path component must carry the pinned version and
+# the pinned candidate. Each discovered source name must carry the version.
+# Generic structure validation is unchanged and still accepts any rcN.
+casbin_rc1_token_in() {
+  local text=$1 token=$2 escaped re
+  escaped=$(printf '%s' "$token" | sed 's/\./\\./g')
+  re="(^|[^0-9A-Za-z])${escaped}([^0-9A-Za-z]|\$)"
+  [[ "$text" =~ $re ]]
+}
+
+casbin_rc1_require_release_pins() {
+  local version candidate url base path file name count=0
+  version=${RELEASE_VERSION:-}
+  candidate=${RELEASE_CANDIDATE:-}
+  url=${RELEASE_URL:-}
+  case "$version" in
+    ""|.*|*.|*..*|*[!0-9.]*)
+      echo "[casbin-rc1] RELEASE_VERSION is not a dotted number" >&2
+      exit 1
+      ;;
+  esac
+  case "$candidate" in
+    ""|*[!A-Za-z0-9]*)
+      echo "[casbin-rc1] RELEASE_CANDIDATE is not a token" >&2
+      exit 1
+      ;;
+  esac
+  if [[ -z "$url" ]]; then
+    echo "[casbin-rc1] RELEASE_URL is empty" >&2
+    exit 1
+  fi
+  base=${url%%\?*}
+  base=${base%/}
+  base=${base##*/}
+  if ! casbin_rc1_token_in "$base" "$version"; then
+    echo "[casbin-rc1] release URL does not carry ${version}" >&2
+    exit 1
+  fi
+  if ! casbin_rc1_token_in "$base" "$candidate"; then
+    echo "[casbin-rc1] release URL does not carry ${candidate}" >&2
+    exit 1
+  fi
+  path=$(casbin_rc1_artifacts_path)
+  file="${path}/.discovered-src-artifacts"
+  casbin_rc1_manifest_file "$file"
+  while IFS= read -r name || [[ -n "${name:-}" ]]; do
+    [[ -z "$name" ]] && continue
+    casbin_rc1_artifact_name_ok "$name"
+    if ! casbin_rc1_token_in "$name" "$version"; then
+      echo "[casbin-rc1] source name does not carry ${version}: ${name}" >&2
+      exit 1
+    fi
+    count=$((count + 1))
+  done < "$file"
+  if [[ "$count" -lt 1 ]]; then
+    echo "[casbin-rc1] discovery manifests list no source artifacts" >&2
+    exit 1
+  fi
 }
 
 casbin_rc1_fetch() {
@@ -198,8 +361,10 @@ casbin_rc1_tar_member() {
   printf '%s\n' "$member"
 }
 
+# Install from the digest-verified archive on every call. A matching
+# launcher byte is not the rest of the distribution.
 casbin_rc1_java17() {
-  local archive member ver
+  local archive member ver top staged prefix
   casbin_rc1_need tar
   mkdir -p "${CASBIN_RC1_ROOT}/src"
   archive="${CASBIN_RC1_ROOT}/src/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
@@ -211,25 +376,36 @@ casbin_rc1_java17() {
     echo "[casbin-rc1] Temurin archive has no bin/java" >&2
     exit 1
   }
-  JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
-  if ! casbin_rc1_java17_ready "$archive" "$member"; then
-    local top
-    rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp" "${CASBIN_RC1_ROOT}/jdk-17"
-    mkdir -p "${CASBIN_RC1_ROOT}/jdk-17.tmp"
-    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/jdk-17.tmp"
-    top=$(find "${CASBIN_RC1_ROOT}/jdk-17.tmp" -type f -path '*/bin/java' -print -quit)
-    if [[ -z "$top" ]]; then
-      echo "[casbin-rc1] Temurin archive has no bin/java" >&2
-      exit 1
-    fi
-    top=$(dirname "$(dirname "$top")")
-    mv "$top" "${CASBIN_RC1_ROOT}/jdk-17"
-    rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+  staged=$(mktemp -d "${CASBIN_RC1_ROOT}/jdk-17.extract.XXXXXX")
+  tar -xzf "$archive" -C "$staged"
+  top=$(find "$staged" -type f -path '*/bin/java' -print -quit)
+  if [[ -z "$top" ]]; then
+    rm -rf "$staged"
+    echo "[casbin-rc1] Temurin archive has no bin/java" >&2
+    exit 1
   fi
-  if ! casbin_rc1_java17_ready "$archive" "$member"; then
+  prefix=$(dirname "$(dirname "$top")")
+  if ! casbin_rc1_pinned_file "$prefix/bin/java" "$prefix" "$archive" "$member" 1; then
+    rm -rf "$staged"
     echo "[casbin-rc1] Temurin java is not the pinned archive" >&2
     exit 1
   fi
+  if [[ "$prefix" == "$staged" ]]; then
+    casbin_rc1_publish_tree "${CASBIN_RC1_ROOT}" "jdk-17" "$staged"
+  else
+    casbin_rc1_publish_tree "${CASBIN_RC1_ROOT}" "jdk-17" "$prefix" || {
+      rm -rf "$staged"
+      exit 1
+    }
+    rm -rf "$staged"
+  fi
+  JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
+  if ! casbin_rc1_pinned_file "$JAVA17" "${CASBIN_RC1_ROOT}/jdk-17" "$archive" "$member" 1; then
+    echo "[casbin-rc1] Temurin java is not the pinned archive" >&2
+    exit 1
+  fi
+  export JAVA_HOME="${CASBIN_RC1_ROOT}/jdk-17"
+  export PATH="${JAVA_HOME}/bin:${PATH}"
   ver=$("$JAVA17" -version 2>&1) || {
     echo "[casbin-rc1] Temurin java did not run" >&2
     exit 1
@@ -243,14 +419,8 @@ casbin_rc1_java17() {
   esac
 }
 
-casbin_rc1_java17_ready() {
-  local archive=$1 member=$2
-  JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
-  casbin_rc1_pinned_file "$JAVA17" "${CASBIN_RC1_ROOT}/jdk-17" "$archive" "$member" 1
-}
-
 casbin_rc1_maven() {
-  local archive member ver
+  local archive member ver staged home
   casbin_rc1_java17
   casbin_rc1_need tar
   mkdir -p "${CASBIN_RC1_ROOT}/src"
@@ -263,23 +433,27 @@ casbin_rc1_maven() {
     echo "[casbin-rc1] Maven archive has no bin/mvn" >&2
     exit 1
   }
-  MVN="${CASBIN_RC1_ROOT}/maven/bin/mvn"
-  if ! casbin_rc1_pinned_file "$MVN" "${CASBIN_RC1_ROOT}/maven" "$archive" "$member" 1; then
-    rm -rf "${CASBIN_RC1_ROOT}/maven.tmp" "${CASBIN_RC1_ROOT}/maven"
-    mkdir -p "${CASBIN_RC1_ROOT}/maven.tmp"
-    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/maven.tmp"
-    if [[ ! -x "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16/bin/mvn" ]]; then
-      echo "[casbin-rc1] Maven archive has no bin/mvn" >&2
-      exit 1
-    fi
-    mv "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16" "${CASBIN_RC1_ROOT}/maven"
-    rm -rf "${CASBIN_RC1_ROOT}/maven.tmp"
+  staged=$(mktemp -d "${CASBIN_RC1_ROOT}/maven.extract.XXXXXX")
+  tar -xzf "$archive" -C "$staged"
+  home="${staged}/apache-maven-3.9.16"
+  if ! casbin_rc1_pinned_file "${home}/bin/mvn" "$home" "$archive" "$member" 1; then
+    rm -rf "$staged"
+    echo "[casbin-rc1] Maven archive has no bin/mvn" >&2
+    exit 1
   fi
+  casbin_rc1_publish_tree "${CASBIN_RC1_ROOT}" "maven" "$home" || {
+    rm -rf "$staged"
+    exit 1
+  }
+  rm -rf "$staged"
+  MVN="${CASBIN_RC1_ROOT}/maven/bin/mvn"
   if ! casbin_rc1_pinned_file "$MVN" "${CASBIN_RC1_ROOT}/maven" "$archive" "$member" 1; then
     echo "[casbin-rc1] Maven is not the pinned archive" >&2
     exit 1
   fi
-  ver=$("$MVN" -version 2>&1) || {
+  export JAVA_HOME="${CASBIN_RC1_ROOT}/jdk-17"
+  export PATH="${JAVA_HOME}/bin:${PATH}"
+  ver=$(JAVA_HOME="$JAVA_HOME" PATH="${JAVA_HOME}/bin:${PATH}" "$MVN" -version 2>&1) || {
     echo "[casbin-rc1] Maven did not run" >&2
     exit 1
   }
@@ -293,7 +467,7 @@ casbin_rc1_maven() {
 }
 
 casbin_rc1_rat_jar() {
-  local archive member jar
+  local archive member jar staged published
   casbin_rc1_java17
   casbin_rc1_need tar
   mkdir -p "${CASBIN_RC1_ROOT}/src"
@@ -306,20 +480,27 @@ casbin_rc1_rat_jar() {
     echo "[casbin-rc1] RAT archive has no apache-rat-0.18.jar" >&2
     exit 1
   }
-  RAT_JAR="${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
-  if ! casbin_rc1_pinned_file "$RAT_JAR" "${CASBIN_RC1_ROOT}/rat" "$archive" "$member" 0; then
-    rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
-    mkdir -p "${CASBIN_RC1_ROOT}/rat.tmp"
-    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/rat.tmp"
-    jar=$(find "${CASBIN_RC1_ROOT}/rat.tmp" -type f -name 'apache-rat-0.18.jar' -print -quit)
-    if [[ -z "$jar" ]]; then
-      echo "[casbin-rc1] RAT archive has no apache-rat-0.18.jar" >&2
-      exit 1
-    fi
-    mkdir -p "${CASBIN_RC1_ROOT}/rat"
-    cp "$jar" "$RAT_JAR"
-    rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
+  staged=$(mktemp -d "${CASBIN_RC1_ROOT}/rat.extract.XXXXXX")
+  tar -xzf "$archive" -C "$staged"
+  jar=$(find "$staged" -type f -name 'apache-rat-0.18.jar' -print -quit)
+  if [[ -z "$jar" ]]; then
+    rm -rf "$staged"
+    echo "[casbin-rc1] RAT archive has no apache-rat-0.18.jar" >&2
+    exit 1
   fi
+  if ! casbin_rc1_pinned_file "$jar" "$(dirname "$jar")" "$archive" "$member" 0; then
+    rm -rf "$staged"
+    echo "[casbin-rc1] RAT jar is not the pinned archive" >&2
+    exit 1
+  fi
+  published="${staged}.jar"
+  cp -P "$jar" "$published" || {
+    rm -rf "$staged" "$published"
+    exit 1
+  }
+  rm -rf "$staged"
+  casbin_rc1_publish_file "${CASBIN_RC1_ROOT}" "rat" "apache-rat-0.18.jar" "$published"
+  RAT_JAR="${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
   if ! casbin_rc1_pinned_file "$RAT_JAR" "${CASBIN_RC1_ROOT}/rat" "$archive" "$member" 0; then
     echo "[casbin-rc1] RAT jar is not the pinned archive" >&2
     exit 1
@@ -593,8 +774,36 @@ casbin_rc1_conformance() {
   fi
 }
 
+# Split a RAT report into classified paths and unbound B marks.
+# A legend line "B Binary file" is not a path. A B mark with no path
+# before it is unbound. The caller compares the path count with Binaries.
+casbin_rc1_rat_split_binaries() {
+  local report=$1 path_file=$2 unbound_file=$3
+  : > "$path_file"
+  : > "$unbound_file"
+  awk -v path_out="$path_file" -v unbound_out="$unbound_file" '
+    {
+      line=$0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+      if (line == "") next
+      if (line ~ /^B[[:space:]]+/) {
+        rest=line
+        sub(/^B[[:space:]]+/, "", rest)
+        if (rest == "Binary file") { pending=""; next }
+        if (pending == "") { print rest >> unbound_out; next }
+        print pending >> path_out
+        pending=""
+        next
+      }
+      if (line ~ /^(Notes|Binaries|Archives|Standards|Unapproved|Unknown):/) next
+      if (line ~ /^(S|N|AL|!|\?)[[:space:]]/) next
+      pending=line
+    }
+  ' "$report"
+}
+
 casbin_rc1_rat_jar_scan() {
-  local report out_dir jar_rc=0 line notes=0 binaries=0 archives=0 standards=0 unapproved="" sum
+  local report out_dir jar_rc=0 line notes=0 binaries=0 archives=0 standards=0 unapproved="" sum saw_binaries=0
   local -a pipe=()
   casbin_rc1_one_tree
   casbin_rc1_fresh_tree
@@ -634,7 +843,7 @@ casbin_rc1_rat_jar_scan() {
   while IFS= read -r line; do
     case "$line" in
       *"Notes:"*) notes=${line##*Notes:}; notes=${notes//[[:space:]]/}; notes=${notes%%[^0-9]*} ;;
-      *"Binaries:"*) binaries=${line##*Binaries:}; binaries=${binaries//[[:space:]]/}; binaries=${binaries%%[^0-9]*} ;;
+      *"Binaries:"*) binaries=${line##*Binaries:}; binaries=${binaries//[[:space:]]/}; binaries=${binaries%%[^0-9]*}; saw_binaries=1 ;;
       *"Archives:"*) archives=${line##*Archives:}; archives=${archives//[[:space:]]/}; archives=${archives%%[^0-9]*} ;;
       *"Standards:"*) standards=${line##*Standards:}; standards=${standards//[[:space:]]/}; standards=${standards%%[^0-9]*} ;;
       *"Unapproved:"*) unapproved=${line##*Unapproved:}; unapproved=${unapproved//[[:space:]]/}; unapproved=${unapproved%%[^0-9]*} ;;
@@ -655,7 +864,7 @@ casbin_rc1_rat_jar_scan() {
     echo "[apache-rat] scanned zero files" >&2
     exit 1
   fi
-  local header_exit=0 binary_exit=0 path resolved desc base paths
+  local header_exit=0 binary_exit=0 path resolved desc base paths path_count unbound_count
   if [[ "$unapproved" -gt 0 || "$jar_rc" -ne 0 ]]; then
     header_exit=1
     echo "[apache-rat] HEADER_EXIT 1"
@@ -663,24 +872,21 @@ casbin_rc1_rat_jar_scan() {
     echo "[apache-rat] HEADER_EXIT 0"
   fi
   paths="${out_dir}/rat-binary-paths.txt"
-  awk '
-    {
-      line=$0
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
-      if (line == "") next
-      if (line ~ /^B[[:space:]]+/) {
-        rest=line
-        sub(/^B[[:space:]]+/, "", rest)
-        if (rest == "Binary file") { pending=""; next }
-        if (pending != "") print pending
-        pending=""
-        next
-      }
-      if (line ~ /^(Notes|Binaries|Archives|Standards|Unapproved|Unknown):/) next
-      if (line ~ /^(S|N|AL|!|\?)[[:space:]]/) next
-      pending=line
-    }
-  ' "$report" > "$paths"
+  casbin_rc1_rat_split_binaries "$report" "$paths" "${paths}.unbound"
+  path_count=$(grep -c . "$paths" || true)
+  unbound_count=$(grep -c . "${paths}.unbound" || true)
+  if [[ "$saw_binaries" -ne 1 ]]; then
+    echo "[apache-rat] report has no Binaries line" >&2
+    binary_exit=1
+  fi
+  if [[ "$unbound_count" -gt 0 ]]; then
+    echo "[apache-rat] unbound binary mark" >&2
+    binary_exit=1
+  fi
+  if [[ "$path_count" -ne "$binaries" ]]; then
+    echo "[apache-rat] binary count ${binaries} does not match classified paths ${path_count}" >&2
+    binary_exit=1
+  fi
   while IFS= read -r path; do
     [[ -z "$path" ]] && continue
     path=${path#/}
