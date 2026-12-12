@@ -122,13 +122,33 @@ casbin_rc1_need() {
   done
 }
 
+# The checksum command must succeed. Its stdout must be one digest
+# line: the hex field, then the file name. A failing command that
+# still prints the pinned digest is not a match. This function is
+# called from a conditional, so the status is checked here.
 casbin_rc1_verify() {
-  local file=$1 algo=$2 want=$3 got
+  local file=$1 algo=$2 want=$3 line="" got="" rest="" rc=0 hex
   case "$algo" in
-    sha256) got=$(sha256sum "$file" | awk '{print $1}') ;;
-    sha512) got=$(sha512sum "$file" | awk '{print $1}') ;;
+    sha256) hex='^[0-9a-f]{64}$' ;;
+    sha512) hex='^[0-9a-f]{128}$' ;;
     *) echo "[casbin-rc1] unknown digest ${algo}" >&2; exit 1 ;;
   esac
+  line=$("${algo}sum" -- "$file") && rc=0 || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[casbin-rc1] checksum command failed $(basename "$file")" >&2
+    return 1
+  fi
+  if [[ "$line" == *$'\n'* || -z "$line" ]]; then
+    echo "[casbin-rc1] checksum output is not one digest $(basename "$file")" >&2
+    return 1
+  fi
+  got=${line%%[[:space:]]*}
+  rest=${line#"$got"}
+  rest=${rest#"${rest%%[![:space:]]*}"}
+  if [[ ! "$got" =~ $hex || -z "$rest" ]]; then
+    echo "[casbin-rc1] checksum output is not one digest $(basename "$file")" >&2
+    return 1
+  fi
   if [[ "$got" != "$want" ]]; then
     echo "[casbin-rc1] checksum mismatch $(basename "$file")" >&2
     echo "[casbin-rc1] got ${got}" >&2
@@ -187,77 +207,145 @@ casbin_rc1_href_is_archive() {
   return 1
 }
 
-# Href values from one anchor tag. Quoted and unquoted attributes
-# are both read. A tag with no href yields nothing.
-casbin_rc1_tag_hrefs() {
-  local tag=$1 matched after value
-  while [[ "$tag" =~ (^|[[:space:]])[Hh][Rr][Ee][Ff][[:space:]]*=[[:space:]]* ]]; do
-    matched=${BASH_REMATCH[0]}
-    after=${tag#*"$matched"}
-    if [[ "$after" == "$tag" ]]; then
-      return 1
-    fi
-    if [[ "$after" == \"* ]]; then
-      after=${after#\"}
-      value=${after%%\"*}
-      tag=${after#"$value"}
-      [[ "$tag" == \"* ]] && tag=${tag#\"}
-    elif [[ "$after" == \'* ]]; then
-      after=${after#\'}
-      value=${after%%\'*}
-      tag=${after#"$value"}
-      [[ "$tag" == \'* ]] && tag=${tag#\'}
-    else
-      value=${after%%[[:space:]>]*}
-      tag=${after#"$value"}
-    fi
-    printf '%s\n' "$value"
-  done
-}
-
-# Every anchor href in one listing body. Link tags are not anchors.
-casbin_rc1_listing_hrefs() {
-  local page=$1 rest tag href anchor_re
-  anchor_re='<[aA]([[:space:]][^>]*)?>'
-  rest=$page
-  while [[ "$rest" =~ $anchor_re ]]; do
-    tag=${BASH_REMATCH[0]}
-    if [[ "$rest" != *"$tag"* ]]; then
-      return 1
-    fi
-    rest=${rest#*"$tag"}
-    while IFS= read -r href || [[ -n "${href:-}" ]]; do
-      [[ -z "$href" ]] && continue
-      printf '%s\n' "$href"
-    done < <(casbin_rc1_tag_hrefs "$tag")
-  done
-}
-
-# The href is the file name. A directory prefix is not removed.
-# Prints ok when every archive href is one safe file name, or none
-# when the page has no archive href. An unsafe href fails.
-casbin_rc1_listing_page_ok() {
-  local page=$1 hrefs href saw=0
-  if ! hrefs=$(casbin_rc1_listing_hrefs "$page"); then
-    echo "[casbin-rc1] listing anchors could not be read" >&2
+# One anchor tag, starting at the first byte of $1, which is the byte
+# after '<'. A '>' inside a quoted attribute does not end the tag.
+# An unclosed quote or a missing '>' fails.
+casbin_rc1_take_anchor() {
+  local rest=$1 i=0 n char quote="" tag="<"
+  n=${#rest}
+  char=${rest:0:1}
+  [[ "$char" == [aA] ]] || return 1
+  if [[ "$n" -lt 2 ]]; then
     return 1
   fi
-  while IFS= read -r href || [[ -n "${href:-}" ]]; do
-    [[ -z "$href" ]] && continue
-    if ! casbin_rc1_href_is_archive "$href"; then
-      continue
+  char=${rest:1:1}
+  case "$char" in
+    [[:space:]]|\>|"/") ;;
+    *) return 1 ;;
+  esac
+  while [[ "$i" -lt "$n" ]]; do
+    char=${rest:i:1}
+    tag+="$char"
+    if [[ -n "$quote" ]]; then
+      if [[ "$char" == "$quote" ]]; then
+        quote=""
+      fi
+    else
+      case "$char" in
+        '"') quote='"' ;;
+        "'") quote="'" ;;
+        '>')
+          printf '%s\n' "$tag"
+          return 0
+          ;;
+      esac
     fi
-    saw=1
-    if ! casbin_rc1_name_is_safe "$href"; then
-      echo "[casbin-rc1] listing entry is not a file name: ${href}" >&2
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# Href values from one anchor tag. Attributes are read in order.
+# A quoted value is not scanned for another href. A tag with no
+# href yields nothing. An unclosed quote fails.
+casbin_rc1_tag_hrefs() {
+  local tag=$1 rest char quote name value lower
+  rest=${tag#<[aA]}
+  rest=${rest%>}
+  while [[ -n "$rest" ]]; do
+    case "${rest:0:1}" in
+      [[:space:]]) rest=${rest:1}; continue ;;
+    esac
+    name=""
+    while [[ -n "$rest" ]]; do
+      char=${rest:0:1}
+      case "$char" in
+        [[:space:]]|"=") break ;;
+        *) name+="$char"; rest=${rest:1} ;;
+      esac
+    done
+    if [[ -z "$name" ]]; then
       return 1
     fi
-  done <<< "$hrefs"
-  if [[ "$saw" -eq 1 ]]; then
-    printf 'ok\n'
-  else
-    printf 'none\n'
-  fi
+    while [[ -n "$rest" && "${rest:0:1}" == [[:space:]] ]]; do
+      rest=${rest:1}
+    done
+    if [[ "${rest:0:1}" != "=" ]]; then
+      continue
+    fi
+    rest=${rest:1}
+    while [[ -n "$rest" && "${rest:0:1}" == [[:space:]] ]]; do
+      rest=${rest:1}
+    done
+    if [[ -z "$rest" ]]; then
+      return 1
+    fi
+    char=${rest:0:1}
+    value=""
+    case "$char" in
+      '"'|"'")
+        quote=$char
+        rest=${rest:1}
+        while [[ -n "$rest" && "${rest:0:1}" != "$quote" ]]; do
+          value+="${rest:0:1}"
+          rest=${rest:1}
+        done
+        if [[ "${rest:0:1}" != "$quote" ]]; then
+          return 1
+        fi
+        rest=${rest:1}
+        ;;
+      *)
+        while [[ -n "$rest" ]]; do
+          char=${rest:0:1}
+          case "$char" in
+            [[:space:]]) break ;;
+            *) value+="$char"; rest=${rest:1} ;;
+          esac
+        done
+        ;;
+    esac
+    lower=${name,,}
+    if [[ "$lower" == "href" ]]; then
+      printf '%s\n' "$value"
+    fi
+  done
+}
+
+# Every anchor href in one listing body. The tag boundary is
+# quote-aware. Link tags are not anchors. A tag that cannot be
+# closed fails the page.
+casbin_rc1_listing_hrefs() {
+  local page=$1 rest tag href boundary body from_tag
+  rest=$page
+  while [[ "$rest" == *'<'* ]]; do
+    rest=${rest#*<}
+    [[ -z "$rest" ]] && break
+    boundary=${rest:1:1}
+    case "${rest:0:1}" in
+      [aA])
+        case "$boundary" in
+          [[:space:]]|\>|"/")
+            if ! tag=$(casbin_rc1_take_anchor "$rest"); then
+              return 1
+            fi
+            body=${tag#<}
+            if [[ "$rest" != "$body"* ]]; then
+              return 1
+            fi
+            rest=${rest#"$body"}
+            if ! from_tag=$(casbin_rc1_tag_hrefs "$tag"); then
+              return 1
+            fi
+            while IFS= read -r href || [[ -n "${href:-}" ]]; do
+              [[ -z "$href" ]] && continue
+              printf '%s\n' "$href"
+            done <<< "$from_tag"
+            ;;
+        esac
+        ;;
+    esac
+  done
 }
 
 # A failed fetch is a failure. An empty body is not a successful page.
@@ -280,9 +368,12 @@ casbin_rc1_http_body_ok() {
   printf '%s' "$body"
 }
 
-# Names from one listing body. The href is kept as the file name.
-casbin_rc1_listing_names() {
-  local page=$1 hrefs href
+# The one archive list from one listing body. Every anchor href is
+# read. Each archive href must already be one file name, and the
+# sidecar names must be file names too. An unsafe href fails.
+# The caller downloads this list and does not parse the page again.
+casbin_rc1_listing_archives() {
+  local page=$1 hrefs href saw=0 out=""
   if ! hrefs=$(casbin_rc1_listing_hrefs "$page"); then
     echo "[casbin-rc1] listing anchors could not be read" >&2
     return 1
@@ -292,12 +383,20 @@ casbin_rc1_listing_names() {
     if ! casbin_rc1_href_is_archive "$href"; then
       continue
     fi
-    if ! casbin_rc1_name_is_safe "$href"; then
+    if ! casbin_rc1_name_is_safe "$href" \
+      || ! casbin_rc1_name_is_safe "${href}.asc" \
+      || ! casbin_rc1_name_is_safe "${href}.sha512"; then
       echo "[casbin-rc1] listing entry is not a file name: ${href}" >&2
       return 1
     fi
-    printf '%s\n' "$href"
+    saw=1
+    out+="${href}"$'\n'
   done <<< "$hrefs"
+  if [[ "$saw" -ne 1 ]]; then
+    echo "[casbin-rc1] listing has no archives" >&2
+    return 1
+  fi
+  printf '%s' "$out"
 }
 
 # The opened path is the owned artifact directory plus one file name.
@@ -338,11 +437,12 @@ casbin_rc1_download_name() {
 }
 
 # One directory listing, at the release URL with one trailing slash.
-# Each archive href must already be one file name. That name is the
-# URL path segment. A nested href fails. The bare URL is not fetched.
-# The artifact directory is removed only after the listing is accepted.
+# Anchor tags are read with quote-aware attributes. The validated
+# archive list is the download list. A nested href fails. The bare
+# URL is not fetched. The artifact directory is removed only after
+# that list is accepted.
 casbin_rc1_discover_release() {
-  local url page status names name dir srcs bins
+  local url page names name dir srcs bins
   url="${RELEASE_URL:-}"
   if [[ -z "$url" ]]; then
     echo "[casbin-rc1] RELEASE_URL is empty" >&2
@@ -356,23 +456,11 @@ casbin_rc1_discover_release() {
     echo "[casbin-rc1] listing is empty" >&2
     exit 1
   fi
-  status=$(casbin_rc1_listing_page_ok "$page") || exit 1
-  if [[ "$status" != ok ]]; then
-    echo "[casbin-rc1] listing has no archives" >&2
-    exit 1
-  fi
-  names=$(casbin_rc1_listing_names "$page") || exit 1
+  names=$(casbin_rc1_listing_archives "$page") || exit 1
   if [[ -z "${names//$'\n'/}" ]]; then
     echo "[casbin-rc1] listing has no archives" >&2
     exit 1
   fi
-  while IFS= read -r name || [[ -n "${name:-}" ]]; do
-    [[ -z "$name" ]] && continue
-    if ! casbin_rc1_name_is_safe "${name}.asc" || ! casbin_rc1_name_is_safe "${name}.sha512"; then
-      echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
-      exit 1
-    fi
-  done <<< "$names"
   casbin_rc1_clear_artifact_dir
   srcs=""
   bins=""
@@ -1353,6 +1441,41 @@ casbin_rc1_lua_publish_staged() {
   fi
 }
 
+# CASBIN_RC1_ROOT is the toolchain directory. Create it when it is
+# missing. A symlink at that path fails and is not followed. The
+# printed path is the canonical directory. Source and staging
+# directories are created under that path.
+casbin_rc1_toolchain_root() {
+  local named root again
+  named="${CASBIN_RC1_ROOT:-}"
+  if [[ -z "$named" ]]; then
+    echo "[casbin-rc1] toolchain root is empty" >&2
+    return 1
+  fi
+  if [[ -L "$named" ]]; then
+    echo "[casbin-rc1] toolchain root is a symlink" >&2
+    return 1
+  fi
+  if [[ ! -d "$named" ]]; then
+    mkdir -p -- "$named" || return 1
+  fi
+  if [[ -L "$named" || ! -d "$named" ]]; then
+    echo "[casbin-rc1] toolchain root is not a directory" >&2
+    return 1
+  fi
+  root=$(cd -- "$named" && pwd -P) || return 1
+  if [[ -L "$root" || ! -d "$root" ]]; then
+    echo "[casbin-rc1] toolchain root is not a directory" >&2
+    return 1
+  fi
+  again=$(cd -- "$root" && pwd -P) || return 1
+  if [[ "$again" != "$root" ]]; then
+    echo "[casbin-rc1] toolchain root canonical path changed" >&2
+    return 1
+  fi
+  printf '%s\n' "$root"
+}
+
 casbin_rc1_lua() {
   local prefix root stage src cc rock pcre2_ok
   prefix="${CASBIN_RC1_ROOT}/lua-5.4.9"
@@ -1374,11 +1497,8 @@ casbin_rc1_lua() {
     casbin_rc1_stop_dnf "libpcre2 headers are missing, needed to build lrexlib-pcre2 for the Lua tests"
   fi
   if ! casbin_rc1_lua_bin_ok "$prefix" || ! casbin_rc1_luarocks_bin_ok "$prefix"; then
-    [[ -d "${CASBIN_RC1_ROOT:-}" ]] || {
-      echo "[casbin-rc1] toolchain root is not a directory" >&2
-      exit 1
-    }
-    root=$(cd "${CASBIN_RC1_ROOT}" && pwd -P) || exit 1
+    root=$(casbin_rc1_toolchain_root) || exit 1
+    prefix="${root}/lua-5.4.9"
     if [[ -L "${root}/src" ]]; then
       echo "[casbin-rc1] toolchain src is a symlink" >&2
       exit 1
@@ -1712,11 +1832,51 @@ casbin_rc1_elixir() {
   fi
 }
 
+# The checkout directory for this component and a 40 hex commit.
+# The commit is checked before the path is built. The result is one
+# direct child of the canonical toolchain root.
+casbin_rc1_conformance_dest() {
+  local sha=$1 root name
+  if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "[casbin-rc1] conformance commit is not 40 hex characters" >&2
+    return 1
+  fi
+  case "${NAME:-}" in
+    pycasbin) name="conformance-py-${sha}" ;;
+    casbin-rs) name="conformance-rs-${sha}" ;;
+    *)
+      echo "[casbin-rc1] conformance is not used by ${NAME:-}" >&2
+      return 1
+      ;;
+  esac
+  root=$(casbin_rc1_toolchain_root) || return 1
+  printf '%s\n' "${root}/${name}"
+}
+
 casbin_rc1_conformance() {
-  local dest=$1 repo=$2 sha=$3 origin head status rc
+  local dest=$1 repo=$2 sha=$3 name root expected origin head status rc
+  if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "[casbin-rc1] conformance commit is not 40 hex characters" >&2
+    exit 1
+  fi
+  case "${NAME:-}" in
+    pycasbin) name="conformance-py-${sha}" ;;
+    casbin-rs) name="conformance-rs-${sha}" ;;
+    *)
+      echo "[casbin-rc1] conformance is not used by ${NAME:-}" >&2
+      exit 1
+      ;;
+  esac
+  root=$(casbin_rc1_toolchain_root) || exit 1
+  expected="${root}/${name}"
+  if [[ "$dest" != "$expected" ]]; then
+    echo "[casbin-rc1] conformance path is not the toolchain child" >&2
+    exit 1
+  fi
+  casbin_rc1_reset_child "$root" "$name" || exit 1
   casbin_rc1_need git
-  rm -rf "$dest"
-  mkdir -p "$dest"
+  mkdir -p -- "$expected"
+  dest=$expected
   git -C "$dest" init
   git -C "$dest" remote add origin "$repo"
   origin=$(git -C "$dest" remote get-url origin)
@@ -1897,8 +2057,85 @@ casbin_rc1_rat_split_binaries() {
   ' "$report"
 }
 
+# One Counters record for Notes, Archives, or Standards. The value is
+# an unsigned integer, optionally followed by that label's RAT
+# description. A leading ! is the overrun mark. A later detail path
+# is not a counter. A second record or a malformed record fails.
+# A missing record returns 2. RAT 0.18 emits Archives and Standards.
+# It does not emit Notes.
+casbin_rc1_rat_section_count() {
+  local report=$1 label=$2 line trimmed body raw saw=0 value="" state=0 desc_re
+  case "$label" in
+    Notes)
+      desc_re='^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]note[[:space:]]files\.$'
+      ;;
+    Archives)
+      desc_re='^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]archive[[:space:]]files\.$'
+      ;;
+    Standards)
+      desc_re='^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]standard[[:space:]]files\.$'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  while IFS= read -r line || [[ -n "${line:-}" ]]; do
+    trimmed=${line#"${line%%[![:space:]]*}"}
+    trimmed=${trimmed%"${trimmed##*[![:space:]]}"}
+    if [[ "$state" -eq 0 && "$trimmed" == "Counters" ]]; then
+      state=1
+      continue
+    fi
+    if [[ "$state" -eq 1 ]]; then
+      case "$trimmed" in
+        -----*) state=2 ;;
+        *) state=0 ;;
+      esac
+      continue
+    fi
+    if [[ "$state" -ne 2 ]]; then
+      continue
+    fi
+    if [[ -z "$trimmed" || "$trimmed" == -----* || "$trimmed" == \** ]]; then
+      state=0
+      continue
+    fi
+    body=$trimmed
+    if [[ "$body" == "!"* ]]; then
+      body=${body#"!"}
+      body=${body#"${body%%[![:space:]]*}"}
+    fi
+    case "$body" in
+      "${label}:"*)
+        raw=${body#"${label}:"}
+        raw=${raw#"${raw%%[![:space:]]*}"}
+        raw=${raw%"${raw##*[![:space:]]}"}
+        if [[ "$raw" == *"${label}:"* ]]; then
+          return 1
+        fi
+        if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+          :
+        elif [[ "$raw" =~ $desc_re ]]; then
+          :
+        else
+          return 1
+        fi
+        if [[ "$saw" -eq 1 ]]; then
+          return 1
+        fi
+        saw=1
+        value=${BASH_REMATCH[1]}
+        ;;
+    esac
+  done < "$report"
+  if [[ "$saw" -ne 1 ]]; then
+    return 2
+  fi
+  printf '%s\n' "$value"
+}
+
 casbin_rc1_rat_jar_scan() {
-  local report out_dir jar_rc=0 line notes=0 binaries=0 archives=0 standards=0 unapproved="" sum binaries_ok=0
+  local report out_dir jar_rc=0 line notes=0 binaries=0 archives=0 standards=0 unapproved="" sum binaries_ok=0 notes_rc=0
   local -a pipe=()
   casbin_rc1_one_tree
   casbin_rc1_fresh_tree
@@ -1935,13 +2172,25 @@ casbin_rc1_rat_jar_scan() {
     echo "[apache-rat] report capture failed" >&2
     exit 1
   fi
-  while IFS= read -r line; do
-    case "$line" in
-      *"Notes:"*) notes=${line##*Notes:}; notes=${notes//[[:space:]]/}; notes=${notes%%[^0-9]*} ;;
-      *"Archives:"*) archives=${line##*Archives:}; archives=${archives//[[:space:]]/}; archives=${archives%%[^0-9]*} ;;
-      *"Standards:"*) standards=${line##*Standards:}; standards=${standards//[[:space:]]/}; standards=${standards%%[^0-9]*} ;;
-    esac
-  done < "$report"
+  if notes=$(casbin_rc1_rat_section_count "$report" Notes); then
+    :
+  else
+    notes_rc=$?
+    if [[ "$notes_rc" -eq 2 ]]; then
+      notes=0
+    else
+      echo "[apache-rat] Notes counter is not one count" >&2
+      exit 1
+    fi
+  fi
+  if ! archives=$(casbin_rc1_rat_section_count "$report" Archives); then
+    echo "[apache-rat] Archives counter is missing or not one count" >&2
+    exit 1
+  fi
+  if ! standards=$(casbin_rc1_rat_section_count "$report" Standards); then
+    echo "[apache-rat] Standards counter is missing or not one count" >&2
+    exit 1
+  fi
   if ! unapproved=$(casbin_rc1_rat_unapproved_counter "$report"); then
     echo "[apache-rat] Unapproved counter is missing or not one count" >&2
     exit 1

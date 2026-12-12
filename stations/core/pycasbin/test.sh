@@ -10,11 +10,9 @@ casbin_rc1_gpg_path
 : "${CONFORMANCE_COMMIT:?CONFORMANCE_COMMIT is unset}"
 casbin_rc1_python
 casbin_rc1_one_tree
-casbin_rc1_conformance \
-  "${CASBIN_RC1_ROOT}/conformance-py-${CONFORMANCE_COMMIT}" \
-  "$CONFORMANCE_REPO" \
-  "$CONFORMANCE_COMMIT"
-export CASBIN_CONFORMANCE_DIR="${CASBIN_RC1_ROOT}/conformance-py-${CONFORMANCE_COMMIT}/conformance"
+dest=$(casbin_rc1_conformance_dest "$CONFORMANCE_COMMIT") || exit 1
+casbin_rc1_conformance "$dest" "$CONFORMANCE_REPO" "$CONFORMANCE_COMMIT"
+export CASBIN_CONFORMANCE_DIR="${dest}/conformance"
 if [[ ! -d "$CASBIN_CONFORMANCE_DIR" ]]; then
   echo "[casbin-rc1] conformance directory missing: ${CASBIN_CONFORMANCE_DIR}" >&2
   exit 1

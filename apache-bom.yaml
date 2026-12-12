@@ -511,11 +511,11 @@ products:
         # Each component has a core apache-discover-and-verify-release.sh.
         # It fetches one directory listing. A failed, empty, or unsafe
         # listing stops the step before the artifact directory is
-        # removed. Every anchor href is read. Each archive href must
-        # already be one URL path segment, and that segment is the
-        # download name. A second listing is not fetched. Later
-        # stations read that same directory. Generic discover is not
-        # used.
+        # removed. Anchor tags are read with quote-aware attributes.
+        # That validated archive list is the download list. Each
+        # archive href must already be one URL path segment. A second
+        # listing is not fetched. Later stations read that same
+        # directory. Generic discover is not used.
         # Each component has a core apache-key-policy.sh. It requires a
         # nonempty 8 or 16 hex signer pin, then every discovery manifest
         # entry to have its archive and signature as direct regular files
