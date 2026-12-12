@@ -8,15 +8,15 @@ casbin_rc1_gpg_path
 casbin_rc1_elixir
 casbin_rc1_one_tree
 cd "$TREE"
-echo "[casbin-rc1] mix local.hex --force"
-mix local.hex --force
-echo "[casbin-rc1] mix local.rebar --force"
-mix local.rebar --force
-echo "[casbin-rc1] mix deps.get"
-mix deps.get
-echo "[casbin-rc1] mix format --check-formatted"
-mix format --check-formatted
-echo "[casbin-rc1] mix deps.compile"
-mix deps.compile
-echo "[casbin-rc1] mix compile --warnings-as-errors"
-mix compile --warnings-as-errors
+echo "[casbin-rc1] ${CASBIN_RC1_MIX} local.hex --force"
+"${CASBIN_RC1_MIX}" local.hex --force
+echo "[casbin-rc1] ${CASBIN_RC1_MIX} local.rebar --force"
+"${CASBIN_RC1_MIX}" local.rebar --force
+echo "[casbin-rc1] ${CASBIN_RC1_MIX} deps.get"
+"${CASBIN_RC1_MIX}" deps.get
+echo "[casbin-rc1] ${CASBIN_RC1_MIX} format --check-formatted"
+"${CASBIN_RC1_MIX}" format --check-formatted
+echo "[casbin-rc1] ${CASBIN_RC1_MIX} deps.compile"
+"${CASBIN_RC1_MIX}" deps.compile
+echo "[casbin-rc1] ${CASBIN_RC1_MIX} compile --warnings-as-errors"
+"${CASBIN_RC1_MIX}" compile --warnings-as-errors

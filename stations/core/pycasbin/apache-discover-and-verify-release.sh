@@ -7,5 +7,6 @@ set -euo pipefail
 IFS=$'\n\t'
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../lib" && pwd)/casbin-rc1-tools.sh"
 casbin_rc1_require_name pycasbin
+casbin_rc1_require_listing_names
 casbin_rc1_clear_artifact_dir
 exec bash "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../generic" && pwd)/apache-discover-and-verify-release.sh"

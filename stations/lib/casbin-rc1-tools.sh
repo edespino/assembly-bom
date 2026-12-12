@@ -168,6 +168,91 @@ casbin_rc1_name_is_safe() {
   return 0
 }
 
+# Generic discover's directory listing keeps the href and passes it to
+# curl -o. A slash in that href writes outside the artifact directory.
+# A signature or checksum href is not an archive name.
+casbin_rc1_href_is_archive() {
+  local name=$1
+  case "$name" in
+    *.asc|*.sha|*.sha256|*.sha512|*.md5|*.sha1) return 1 ;;
+  esac
+  case "$name" in
+    *.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.zip) return 0 ;;
+  esac
+  return 1
+}
+
+# mode raw: the href is the output name, which is what the curl branch
+# downloads. mode base: the no-slash fallback keeps only the last segment.
+# Prints ok when every archive name is one safe file name, or none when
+# the page has no archive href. An unsafe name fails.
+casbin_rc1_listing_page_ok() {
+  local page=$1 mode=$2 rest name saw=0
+  rest=$page
+  while [[ "$rest" == *'href="'* ]]; do
+    rest=${rest#*href=\"}
+    name=${rest%%\"*}
+    if [[ "$name" == "$rest" ]]; then
+      break
+    fi
+    rest=${rest#"$name"}
+    if [[ "$rest" == \"* ]]; then
+      rest=${rest#\"}
+    fi
+    if ! casbin_rc1_href_is_archive "$name"; then
+      continue
+    fi
+    saw=1
+    if [[ "$mode" == base ]]; then
+      name=${name##*/}
+    fi
+    if ! casbin_rc1_name_is_safe "$name"; then
+      echo "[casbin-rc1] listing entry is not a file name: ${name}" >&2
+      return 1
+    fi
+  done
+  if [[ "$saw" -eq 1 ]]; then
+    printf 'ok\n'
+  else
+    printf 'none\n'
+  fi
+}
+
+casbin_rc1_http_body() {
+  local url=$1 body
+  if command -v curl >/dev/null 2>&1; then
+    body=$(curl -s --max-time 60 "$url" || true)
+  elif command -v wget >/dev/null 2>&1; then
+    body=$(wget -q -O - "$url" || true)
+  else
+    echo "[casbin-rc1] listing tool is missing" >&2
+    return 1
+  fi
+  printf '%s' "$body"
+}
+
+# Run before generic discover. The slash listing is checked as raw
+# output names. Only an empty listing falls through to basenames.
+casbin_rc1_require_listing_names() {
+  local page status url
+  url="${RELEASE_URL:-}"
+  if [[ -z "$url" ]]; then
+    echo "[casbin-rc1] RELEASE_URL is empty" >&2
+    exit 1
+  fi
+  while [[ "$url" == */ ]]; do
+    url=${url%/}
+  done
+  page=$(casbin_rc1_http_body "${url}/") || exit 1
+  status=$(casbin_rc1_listing_page_ok "$page" raw) || exit 1
+  if [[ "$status" == ok ]]; then
+    return 0
+  fi
+  page=$(casbin_rc1_http_body "$url") || exit 1
+  status=$(casbin_rc1_listing_page_ok "$page" base) || exit 1
+  return 0
+}
+
 # Generic key policy lists signatures with find -type f and does not
 # enter a symlinked directory. The archive and its .asc must be direct
 # regular files in that walk, or the manifest entry is not verified.
@@ -234,6 +319,20 @@ casbin_rc1_reject_artifact_overlap() {
   parts="${PARTS_DIR:-$HOME/bom-parts}"
   art=$(casbin_rc1_artifacts_path)
   comp="${parts}/${NAME}"
+  # A symlink is not a real artifact directory. Reject it before
+  # extract removes the component directory.
+  if [[ -L "$art" ]]; then
+    echo "[casbin-rc1] artifact directory is not a real directory" >&2
+    exit 1
+  fi
+  if [[ -e "$art" && ! -d "$art" ]]; then
+    echo "[casbin-rc1] artifact directory is not a real directory" >&2
+    exit 1
+  fi
+  if [[ -L "$comp" ]]; then
+    echo "[casbin-rc1] extract directory is not a real directory" >&2
+    exit 1
+  fi
   if [[ "$art" == "$comp" || "$art" == "$comp"/* || "$comp" == "$art"/* ]]; then
     echo "[casbin-rc1] artifact directory overlaps the extract directory" >&2
     exit 1
@@ -1173,6 +1272,46 @@ casbin_rc1_elixir_short_ok() {
   [[ "$line" == "1.15.8" ]]
 }
 
+# A cache is complete only when elixir is 1.15.8 and bin/mix is a
+# regular executable inside that prefix. A missing mix must be
+# reinstalled, not borrowed from PATH.
+casbin_rc1_elixir_cache_ok() {
+  local elixir=$1 root mix
+  if [[ -L "$elixir" || ! -d "$elixir" ]]; then
+    return 1
+  fi
+  if [[ ! -x "${elixir}/bin/elixir" || ! -x "${elixir}/bin/mix" ]]; then
+    return 1
+  fi
+  if [[ -L "${elixir}/bin/mix" ]]; then
+    return 1
+  fi
+  casbin_rc1_elixir_short_ok "${elixir}/bin/elixir" || return 1
+  root=$(cd "$elixir" && pwd -P) || return 1
+  mix=$(readlink -f "${elixir}/bin/mix") || return 1
+  case "$mix" in
+    "$root"/*) ;;
+    *) return 1 ;;
+  esac
+  [[ -f "$mix" && -x "$mix" ]]
+}
+
+# Elixir execs the command name erl. Point that name at the verified
+# launcher so a cached erl in the Elixir prefix is not the one Mix runs.
+casbin_rc1_pin_otp_launcher() {
+  local launcher=$1 elixir=$2 otp=$3 erl_dir root
+  root="${CASBIN_RC1_ROOT:-}"
+  if [[ -z "$root" || -L "$root" || ! -d "$root" ]]; then
+    return 1
+  fi
+  root=$(cd "$root" && pwd -P) || return 1
+  erl_dir="${root}/otp-erl"
+  rm -rf -- "$erl_dir"
+  mkdir -p -- "$erl_dir"
+  ln -s "$launcher" "${erl_dir}/erl"
+  export PATH="${erl_dir}:${elixir}/bin:${otp}/bin:${PATH}"
+}
+
 # Prints nothing and returns 0 when this OTP's crypto NIF links OpenSSL 3
 # and the ssl application starts. A prebuilt that needs libcrypto.so.1.1 fails.
 casbin_rc1_otp_crypto_ok() {
@@ -1259,7 +1398,7 @@ casbin_rc1_elixir() {
       ;;
   esac
   export PATH="${launcher_bin}:${otp}/bin:${PATH}"
-  if [[ ! -x "${elixir}/bin/elixir" ]] || ! casbin_rc1_elixir_short_ok "${elixir}/bin/elixir"; then
+  if ! casbin_rc1_elixir_cache_ok "$elixir"; then
     casbin_rc1_fetch \
       "https://github.com/elixir-lang/elixir/releases/download/v1.15.8/elixir-otp-26.zip" \
       "${CASBIN_RC1_ROOT}/src/elixir-otp-26.zip" sha256 \
@@ -1268,13 +1407,15 @@ casbin_rc1_elixir() {
     mkdir -p "$elixir"
     unzip -q "${CASBIN_RC1_ROOT}/src/elixir-otp-26.zip" -d "$elixir"
   fi
-  if [[ ! -x "${elixir}/bin/elixir" || ! -x "${otp}/bin/erl" ]]; then
-    echo "[casbin-rc1] Elixir 1.15.8 or OTP 26.2.5.9 did not install" >&2
+  if ! casbin_rc1_elixir_cache_ok "$elixir"; then
+    echo "[casbin-rc1] Elixir 1.15.8 cache has no pinned mix" >&2
     exit 1
   fi
-  export PATH="${elixir}/bin:${launcher_bin}:${otp}/bin:${PATH}"
-  # Mix runs whichever erl PATH finds. Elixir's bin is first, so a
-  # cached erl there must be the launcher that was just verified.
+  CASBIN_RC1_MIX=$(readlink -f "${elixir}/bin/mix") || exit 1
+  export CASBIN_RC1_MIX
+  # Elixir's script execs the command name erl. The first PATH entry is
+  # a link to the verified launcher, ahead of any cached erl.
+  casbin_rc1_pin_otp_launcher "$launcher" "$elixir" "$otp" || exit 1
   if ! casbin_rc1_otp_path_ok "$launcher"; then
     echo "[casbin-rc1] PATH erl is not the verified OTP launcher" >&2
     exit 1
