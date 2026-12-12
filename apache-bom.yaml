@@ -503,6 +503,126 @@ products:
             - build
             - test
 
+        # Apache Casbin RC1 source archives. No staging repository.
+        # One bad archive fails only that component. Header runs before prepare.
+        # PyCasbin and Casbin Rust have a core apache-rat.sh (RAT 0.18 jar).
+        # Lua and Elixir have a core apache-rat.sh that runs generic RAT
+        # with the pinned Java 17 and Maven 3.9.
+        # Each component has a core apache-key-policy.sh. It requires every
+        # discovery manifest entry to have its archive and signature in the
+        # artifact directory extract will use, then runs generic key policy
+        # on that directory only.
+        # Each component has a core apache-extract-discovered.sh. It removes
+        # a previous extract, then runs generic extract. A directory name
+        # match is not a pass.
+        # Each component has a core apache-validate-release-structure.sh.
+        # The release URL must carry the pinned version and candidate, and
+        # each discovered source name must carry the pinned version.
+        # Rust and Lua build.sh do not compile. The test step is the compile.
+        - name: pycasbin
+          env:
+            RELEASE_VERSION: "2.9.0"
+            RELEASE_CANDIDATE: "rc1"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/casbin/pycasbin-2.9.0-incubating-rc1"
+            KEYS_URL: "https://downloads.apache.org/incubator/casbin/KEYS"
+            SOURCE_REPO: "https://github.com/apache/casbin-pycasbin.git"
+            SOURCE_TAG: "5308b313da62c8e2baf6825c4537ade7fbf3b429"
+            RELEASE_COMMIT: "5308b313da62c8e2baf6825c4537ade7fbf3b429"
+            CONFORMANCE_REPO: "https://github.com/apache/casbin.git"
+            CONFORMANCE_COMMIT: "6a018f27246f5f270f6cfa6ca3e8c82f45812bec"
+            SIGNING_KEY_ID: "83A465B996E22C88"
+          steps:
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - apache-key-policy
+            - apache-extract-discovered
+            - apache-category-x-scan
+            - apache-rat
+            - apache-compare-to-tag
+            - apache-validate-release-structure
+            - apache-validate-compliance
+            - prepare
+            - apache-review-license-compliance
+            - build
+            - test
+
+        - name: casbin-rs
+          env:
+            RELEASE_VERSION: "3.0.0"
+            RELEASE_CANDIDATE: "rc1"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/casbin/casbin-rs-3.0.0-incubating-rc1"
+            KEYS_URL: "https://downloads.apache.org/incubator/casbin/KEYS"
+            SOURCE_REPO: "https://github.com/apache/casbin-rs.git"
+            SOURCE_TAG: "56fef25cde96c61958926f3b5a24bc838df0e537"
+            RELEASE_COMMIT: "56fef25cde96c61958926f3b5a24bc838df0e537"
+            CONFORMANCE_REPO: "https://github.com/apache/casbin.git"
+            CONFORMANCE_COMMIT: "c92cc6a070e65dc621210c8d451de3092683cd1c"
+            SIGNING_KEY_ID: "83A465B996E22C88"
+          steps:
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - apache-key-policy
+            - apache-extract-discovered
+            - apache-category-x-scan
+            - apache-rat
+            - apache-compare-to-tag
+            - apache-validate-release-structure
+            - apache-validate-compliance
+            - prepare
+            - apache-review-license-compliance
+            - build
+            - test
+
+        - name: lua-casbin
+          env:
+            RELEASE_VERSION: "1.47.0"
+            RELEASE_CANDIDATE: "rc1"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/casbin/lua-casbin-1.47.0-incubating-rc1"
+            KEYS_URL: "https://downloads.apache.org/incubator/casbin/KEYS"
+            SOURCE_REPO: "https://github.com/apache/casbin-lua-casbin.git"
+            SOURCE_TAG: "aa57981dff65585eef83270605d89857e345e67e"
+            RELEASE_COMMIT: "aa57981dff65585eef83270605d89857e345e67e"
+            SIGNING_KEY_ID: "83A465B996E22C88"
+          steps:
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - apache-key-policy
+            - apache-extract-discovered
+            - apache-category-x-scan
+            - apache-rat
+            - apache-compare-to-tag
+            - apache-validate-release-structure
+            - apache-validate-compliance
+            - prepare
+            - apache-review-license-compliance
+            - build
+            - test
+
+        - name: casbin-ex
+          env:
+            RELEASE_VERSION: "1.14.0"
+            RELEASE_CANDIDATE: "rc1"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/casbin/casbin-ex-1.14.0-incubating-rc1"
+            KEYS_URL: "https://downloads.apache.org/incubator/casbin/KEYS"
+            SOURCE_REPO: "https://github.com/apache/casbin-ex.git"
+            SOURCE_TAG: "026711533fc7bed468d763ffab417588f215ab05"
+            RELEASE_COMMIT: "026711533fc7bed468d763ffab417588f215ab05"
+            SIGNING_KEY_ID: "83A465B996E22C88"
+          steps:
+            - apache-require-source-identity
+            - apache-discover-and-verify-release
+            - apache-key-policy
+            - apache-extract-discovered
+            - apache-category-x-scan
+            - apache-rat
+            - apache-compare-to-tag
+            - apache-validate-release-structure
+            - apache-validate-compliance
+            - prepare
+            - apache-review-license-compliance
+            - build
+            - test
+
       # Build tool dependencies
       dependencies:
         - name: sbt
