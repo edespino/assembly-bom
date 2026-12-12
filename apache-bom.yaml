@@ -512,6 +512,7 @@ products:
         # It fetches one directory listing. A failed, empty, or unsafe
         # listing stops the step before the artifact directory is
         # removed. Anchor tags are read with quote-aware attributes.
+        # Text inside comments and other tags is not an anchor.
         # That validated archive list is the download list. Each
         # archive href must already be one URL path segment. A second
         # listing is not fetched. Later stations read that same

@@ -122,18 +122,19 @@ casbin_rc1_need() {
   done
 }
 
-# The checksum command must succeed. Its stdout must be one digest
-# line: the hex field, then the file name. A failing command that
-# still prints the pinned digest is not a match. This function is
-# called from a conditional, so the status is checked here.
+# The checksum command must succeed. The file is hashed on stdin.
+# GNU prints one record, "hex  -", and a record for another path
+# is not this file. A failing command that still prints the pinned
+# digest is not a match. This function is called from a conditional,
+# so the status is checked here.
 casbin_rc1_verify() {
-  local file=$1 algo=$2 want=$3 line="" got="" rest="" rc=0 hex
+  local file=$1 algo=$2 want=$3 line="" got="" rc=0 hex
   case "$algo" in
     sha256) hex='^[0-9a-f]{64}$' ;;
     sha512) hex='^[0-9a-f]{128}$' ;;
     *) echo "[casbin-rc1] unknown digest ${algo}" >&2; exit 1 ;;
   esac
-  line=$("${algo}sum" -- "$file") && rc=0 || rc=$?
+  line=$("${algo}sum" < "$file") && rc=0 || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     echo "[casbin-rc1] checksum command failed $(basename "$file")" >&2
     return 1
@@ -143,9 +144,7 @@ casbin_rc1_verify() {
     return 1
   fi
   got=${line%%[[:space:]]*}
-  rest=${line#"$got"}
-  rest=${rest#"${rest%%[![:space:]]*}"}
-  if [[ ! "$got" =~ $hex || -z "$rest" ]]; then
+  if [[ ! "$got" =~ $hex || "$line" != "${got}  -" ]]; then
     echo "[casbin-rc1] checksum output is not one digest $(basename "$file")" >&2
     return 1
   fi
@@ -207,22 +206,13 @@ casbin_rc1_href_is_archive() {
   return 1
 }
 
-# One anchor tag, starting at the first byte of $1, which is the byte
-# after '<'. A '>' inside a quoted attribute does not end the tag.
-# An unclosed quote or a missing '>' fails.
-casbin_rc1_take_anchor() {
-  local rest=$1 i=0 n char quote="" tag="<"
+# One tag, starting at '<'. A '>' inside a quoted attribute does not
+# end the tag. An unclosed quote or a missing '>' fails. The tag text
+# is intact, including a newline inside an attribute.
+casbin_rc1_take_tag() {
+  local rest=$1 i=1 n char quote="" tag="<"
   n=${#rest}
-  char=${rest:0:1}
-  [[ "$char" == [aA] ]] || return 1
-  if [[ "$n" -lt 2 ]]; then
-    return 1
-  fi
-  char=${rest:1:1}
-  case "$char" in
-    [[:space:]]|\>|"/") ;;
-    *) return 1 ;;
-  esac
+  [[ "${rest:0:1}" == "<" ]] || return 1
   while [[ "$i" -lt "$n" ]]; do
     char=${rest:i:1}
     tag+="$char"
@@ -235,7 +225,7 @@ casbin_rc1_take_anchor() {
         '"') quote='"' ;;
         "'") quote="'" ;;
         '>')
-          printf '%s\n' "$tag"
+          printf '%s' "$tag"
           return 0
           ;;
       esac
@@ -307,44 +297,60 @@ casbin_rc1_tag_hrefs() {
     esac
     lower=${name,,}
     if [[ "$lower" == "href" ]]; then
+      # A newline would be a second record after this value is printed.
+      # The href is one value, or the page fails.
+      case "$value" in
+        *$'\n'*|*$'\r'*) return 1 ;;
+      esac
       printf '%s\n' "$value"
     fi
   done
 }
 
-# Every anchor href in one listing body. The tag boundary is
-# quote-aware. Link tags are not anchors. A tag that cannot be
+# Every anchor href in one listing body. Tags and comments are read
+# as themselves. A quoted attribute and a comment are not anchors.
+# Each href is one intact value. A tag or comment that cannot be
 # closed fails the page.
 casbin_rc1_listing_hrefs() {
-  local page=$1 rest tag href boundary body from_tag
+  local page=$1 rest tag name from_tag href
   rest=$page
-  while [[ "$rest" == *'<'* ]]; do
+  while [[ -n "$rest" ]]; do
+    if [[ "$rest" == "<!--"* ]]; then
+      if [[ "$rest" != *"-->"* ]]; then
+        return 1
+      fi
+      rest=${rest#*-->}
+      continue
+    fi
+    if [[ "$rest" == "<"* ]]; then
+      if ! tag=$(casbin_rc1_take_tag "$rest"); then
+        return 1
+      fi
+      if [[ "$rest" != "$tag"* ]]; then
+        return 1
+      fi
+      rest=${rest#"$tag"}
+      name=${tag:1}
+      name=${name%%[[:space:]>/]*}
+      if [[ "$name" == [aA] ]]; then
+        if ! from_tag=$(casbin_rc1_tag_hrefs "$tag"); then
+          return 1
+        fi
+        while IFS= read -r href || [[ -n "${href:-}" ]]; do
+          [[ -z "$href" ]] && continue
+          case "$href" in
+            *$'\n'*|*$'\r'*) return 1 ;;
+          esac
+          printf '%s\n' "$href"
+        done <<< "$from_tag"
+      fi
+      continue
+    fi
+    if [[ "$rest" != *"<"* ]]; then
+      break
+    fi
     rest=${rest#*<}
-    [[ -z "$rest" ]] && break
-    boundary=${rest:1:1}
-    case "${rest:0:1}" in
-      [aA])
-        case "$boundary" in
-          [[:space:]]|\>|"/")
-            if ! tag=$(casbin_rc1_take_anchor "$rest"); then
-              return 1
-            fi
-            body=${tag#<}
-            if [[ "$rest" != "$body"* ]]; then
-              return 1
-            fi
-            rest=${rest#"$body"}
-            if ! from_tag=$(casbin_rc1_tag_hrefs "$tag"); then
-              return 1
-            fi
-            while IFS= read -r href || [[ -n "${href:-}" ]]; do
-              [[ -z "$href" ]] && continue
-              printf '%s\n' "$href"
-            done <<< "$from_tag"
-            ;;
-        esac
-        ;;
-    esac
+    rest="<${rest}"
   done
 }
 
@@ -437,10 +443,10 @@ casbin_rc1_download_name() {
 }
 
 # One directory listing, at the release URL with one trailing slash.
-# Anchor tags are read with quote-aware attributes. The validated
-# archive list is the download list. A nested href fails. The bare
-# URL is not fetched. The artifact directory is removed only after
-# that list is accepted.
+# Anchor tags are read with quote-aware attributes. Comments and
+# other tags are not anchors. The validated archive list is the
+# download list. A nested href fails. The bare URL is not fetched.
+# The artifact directory is removed only after that list is accepted.
 casbin_rc1_discover_release() {
   local url page names name dir srcs bins
   url="${RELEASE_URL:-}"
@@ -633,17 +639,49 @@ casbin_rc1_require_signer_pin() {
 # Point generic key policy at the directory discover and extract share.
 # Every manifest entry needs its archive and its .asc in that directory.
 # A signature in any other directory cannot satisfy this step.
+# Generic policy reads KEY_POLICY_DIRS as a newline-separated list.
+# The value is the one canonical artifact directory, with no break.
 casbin_rc1_bind_discovered_signatures() {
-  local path casbin_rc1_note_count=0
+  local path parts resolved casbin_rc1_note_count=0
   casbin_rc1_require_signer_pin
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  case "$parts" in
+    *$'\n'*|*$'\r'*)
+      echo "[casbin-rc1] PARTS_DIR is not one directory" >&2
+      exit 1
+      ;;
+  esac
   path=$(casbin_rc1_artifacts_path)
-  casbin_rc1_take_manifest "$path" ".discovered-src-artifacts"
-  casbin_rc1_take_manifest "$path" ".discovered-bin-artifacts"
+  case "$path" in
+    *$'\n'*|*$'\r'*)
+      echo "[casbin-rc1] artifact directory is not one directory" >&2
+      exit 1
+      ;;
+  esac
+  if [[ ! -d "$parts" || -L "$path" || ! -d "$path" ]]; then
+    echo "[casbin-rc1] artifact directory is not a real directory" >&2
+    exit 1
+  fi
+  parts=$(cd -- "$parts" && pwd -P) || exit 1
+  resolved=$(cd -- "$path" && pwd -P) || exit 1
+  if [[ "$resolved" != "${parts}/${NAME}-artifacts" ]]; then
+    echo "[casbin-rc1] artifact directory is not owned by ${NAME}" >&2
+    exit 1
+  fi
+  case "$resolved" in
+    *$'\n'*|*$'\r'*)
+      echo "[casbin-rc1] artifact directory is not one directory" >&2
+      exit 1
+      ;;
+  esac
+  casbin_rc1_take_manifest "$resolved" ".discovered-src-artifacts"
+  casbin_rc1_take_manifest "$resolved" ".discovered-bin-artifacts"
   if [[ "$casbin_rc1_note_count" -lt 1 ]]; then
     echo "[casbin-rc1] discovery manifests list no artifacts" >&2
     exit 1
   fi
-  export KEY_POLICY_DIRS="$path"
+  KEY_POLICY_DIRS=$resolved
+  export KEY_POLICY_DIRS
 }
 
 # Remove $root/$name. A symlink is unlinked and its target is left alone.
@@ -1104,7 +1142,7 @@ CASBIN_RC1_ROOT="${HOME}/toolchains"
 # member of a digest-verified archive. need_exec 1 also requires +x.
 casbin_rc1_pinned_file() {
   local path=$1 prefix=$2 archive=$3 member=$4 need_exec=${5:-1}
-  local resolved got want
+  local resolved got want got_hex want_hex
   [[ -e "$path" && -d "$prefix" && -f "$archive" ]] || return 1
   prefix=$(cd "$prefix" && pwd -P) || return 1
   resolved=$(readlink -f "$path") || return 1
@@ -1116,11 +1154,21 @@ casbin_rc1_pinned_file() {
   if [[ "$need_exec" -eq 1 && ! -x "$resolved" ]]; then
     return 1
   fi
-  got=$(sha256sum -- "$resolved") || return 1
+  # Both hashes are stdin records, "hex  -". A filename record is a
+  # different input. Strip nothing until that record matches.
+  got=$(sha256sum < "$resolved") || return 1
   want=$(set -o pipefail; tar -xOf "$archive" "$member" | sha256sum) || return 1
-  got=${got%%[[:space:]]*}
-  want=${want%%[[:space:]]*}
-  [[ "$got" =~ ^[0-9a-f]{64}$ && "$got" == "$want" ]]
+  case "$got" in
+    *$'\n'*|*$'\r'*) return 1 ;;
+  esac
+  case "$want" in
+    *$'\n'*|*$'\r'*) return 1 ;;
+  esac
+  got_hex=${got%%[[:space:]]*}
+  want_hex=${want%%[[:space:]]*}
+  [[ "$got" == "${got_hex}  -" ]] || return 1
+  [[ "$want" == "${want_hex}  -" ]] || return 1
+  [[ "$got_hex" =~ ^[0-9a-f]{64}$ && "$got_hex" == "$want_hex" ]]
 }
 
 casbin_rc1_tar_member() {
@@ -1144,6 +1192,7 @@ casbin_rc1_tar_member() {
 # launcher byte is not the rest of the distribution.
 casbin_rc1_java17() {
   local archive member ver top staged prefix
+  casbin_rc1_use_toolchain_root || exit 1
   casbin_rc1_need tar
   mkdir -p "${CASBIN_RC1_ROOT}/src"
   archive="${CASBIN_RC1_ROOT}/src/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
@@ -1200,6 +1249,7 @@ casbin_rc1_java17() {
 
 casbin_rc1_maven() {
   local archive member ver staged home
+  casbin_rc1_use_toolchain_root || exit 1
   casbin_rc1_java17
   casbin_rc1_need tar
   mkdir -p "${CASBIN_RC1_ROOT}/src"
@@ -1247,6 +1297,7 @@ casbin_rc1_maven() {
 
 casbin_rc1_rat_jar() {
   local archive member jar staged published
+  casbin_rc1_use_toolchain_root || exit 1
   casbin_rc1_java17
   casbin_rc1_need tar
   mkdir -p "${CASBIN_RC1_ROOT}/src"
@@ -1317,6 +1368,7 @@ casbin_rc1_python_prefix_ok() {
 
 casbin_rc1_python() {
   local archive top prefix resolved
+  casbin_rc1_use_toolchain_root || exit 1
   casbin_rc1_need tar
   PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
   if casbin_rc1_python_prefix_ok; then
@@ -1367,6 +1419,7 @@ casbin_rc1_python() {
 
 casbin_rc1_rust() {
   local init
+  casbin_rc1_use_toolchain_root || exit 1
   casbin_rc1_need curl
   export RUSTUP_HOME="${CASBIN_RC1_ROOT}/rustup"
   export CARGO_HOME="${CASBIN_RC1_ROOT}/cargo"
@@ -1476,8 +1529,33 @@ casbin_rc1_toolchain_root() {
   printf '%s\n' "$root"
 }
 
+# Bind CASBIN_RC1_ROOT to that canonical directory. A symlink fails
+# and is not followed. Cache probes, downloads, and publication run
+# only after this returns.
+casbin_rc1_use_toolchain_root() {
+  local root
+  root=$(casbin_rc1_toolchain_root) || return 1
+  CASBIN_RC1_ROOT=$root
+  export CASBIN_RC1_ROOT
+}
+
+# cd, configure, make, and make install each have to succeed. This
+# function is invoked as the left side of ||, which turns errexit off,
+# so the steps are chained. The cd stays in a subshell.
+casbin_rc1_luarocks_build() {
+  local src=$1 prefix=$2
+  (
+    cd "${src}/luarocks-3.12.2" &&
+      ./configure --prefix="$prefix" --lua-version=5.4 \
+        --with-lua-bin="${prefix}/bin" --with-lua-include="${prefix}/include" &&
+      make &&
+      make install
+  )
+}
+
 casbin_rc1_lua() {
   local prefix root stage src cc rock pcre2_ok
+  casbin_rc1_use_toolchain_root || exit 1
   prefix="${CASBIN_RC1_ROOT}/lua-5.4.9"
   casbin_rc1_need tar make curl
   if command -v cc >/dev/null 2>&1; then
@@ -1534,13 +1612,7 @@ casbin_rc1_lua() {
     # published directory, not the stage that was just renamed away.
     casbin_rc1_reset_child "$src" "luarocks-3.12.2" || exit 1
     tar -xzf "${src}/luarocks-3.12.2.tar.gz" -C "$src"
-    (
-      cd "${src}/luarocks-3.12.2"
-      ./configure --prefix="$prefix" --lua-version=5.4 \
-        --with-lua-bin="${prefix}/bin" --with-lua-include="${prefix}/include"
-      make
-      make install
-    ) || exit 1
+    casbin_rc1_luarocks_build "$src" "$prefix" || exit 1
     casbin_rc1_reset_child "$src" "luarocks-3.12.2" || exit 1
     if ! casbin_rc1_luarocks_bin_ok "$prefix"; then
       echo "[casbin-rc1] LuaRocks 3.12.2 is not the pinned install" >&2
@@ -1735,6 +1807,7 @@ casbin_rc1_otp_crypto_ok() {
 
 casbin_rc1_elixir() {
   local otp elixir jobs src launcher launcher_bin otp_root elixir_bin
+  casbin_rc1_use_toolchain_root || exit 1
   casbin_rc1_need tar unzip
   otp="${CASBIN_RC1_ROOT}/otp-26.2.5.9"
   elixir="${CASBIN_RC1_ROOT}/elixir-1.15.8"
@@ -1942,9 +2015,9 @@ casbin_rc1_rat_binary_counter() {
         if [[ "$raw" == *"Binaries:"* ]]; then
           return 1
         fi
-        if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+        if [[ "$raw" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
           :
-        elif [[ "$raw" =~ ^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]binary[[:space:]]files\.$ ]]; then
+        elif [[ "$raw" =~ ^(0|[1-9][0-9]{0,8})[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]binary[[:space:]]files\.$ ]]; then
           :
         else
           return 1
@@ -2002,9 +2075,9 @@ casbin_rc1_rat_unapproved_counter() {
         if [[ "$raw" == *"Unapproved:"* ]]; then
           return 1
         fi
-        if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+        if [[ "$raw" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
           :
-        elif [[ "$raw" =~ ^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]unapproved[[:space:]]licenses\.$ ]]; then
+        elif [[ "$raw" =~ ^(0|[1-9][0-9]{0,8})[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]unapproved[[:space:]]licenses\.$ ]]; then
           :
         else
           return 1
@@ -2067,13 +2140,13 @@ casbin_rc1_rat_section_count() {
   local report=$1 label=$2 line trimmed body raw saw=0 value="" state=0 desc_re
   case "$label" in
     Notes)
-      desc_re='^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]note[[:space:]]files\.$'
+      desc_re='^(0|[1-9][0-9]{0,8})[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]note[[:space:]]files\.$'
       ;;
     Archives)
-      desc_re='^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]archive[[:space:]]files\.$'
+      desc_re='^(0|[1-9][0-9]{0,8})[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]archive[[:space:]]files\.$'
       ;;
     Standards)
-      desc_re='^([0-9]+)[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]standard[[:space:]]files\.$'
+      desc_re='^(0|[1-9][0-9]{0,8})[[:space:]]+A[[:space:]]count[[:space:]]of[[:space:]]standard[[:space:]]files\.$'
       ;;
     *)
       return 1
@@ -2113,7 +2186,7 @@ casbin_rc1_rat_section_count() {
         if [[ "$raw" == *"${label}:"* ]]; then
           return 1
         fi
-        if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+        if [[ "$raw" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
           :
         elif [[ "$raw" =~ $desc_re ]]; then
           :
@@ -2132,6 +2205,37 @@ casbin_rc1_rat_section_count() {
     return 2
   fi
   printf '%s\n' "$value"
+}
+
+# A RAT count is a canonical decimal: 0, or a number that does not start
+# with 0, at most nine digits. A leading zero is not zero. The limit
+# keeps a later arithmetic sum inside a signed 64-bit value.
+casbin_rc1_rat_count_canonical() {
+  [[ "$1" =~ ^(0|[1-9][0-9]{0,8})$ ]]
+}
+
+casbin_rc1_rat_sum() {
+  local notes=$1 binaries=$2 archives=$3 standards=$4
+  casbin_rc1_rat_count_canonical "$notes" || return 1
+  casbin_rc1_rat_count_canonical "$binaries" || return 1
+  casbin_rc1_rat_count_canonical "$archives" || return 1
+  casbin_rc1_rat_count_canonical "$standards" || return 1
+  echo $((notes + binaries + archives + standards))
+}
+
+# Clear only when both values are the canonical zero.
+casbin_rc1_rat_header_clear() {
+  local unapproved=$1 jar_rc=$2
+  casbin_rc1_rat_count_canonical "$unapproved" || return 1
+  casbin_rc1_rat_count_canonical "$jar_rc" || return 1
+  [[ "$unapproved" == "0" && "$jar_rc" == "0" ]]
+}
+
+casbin_rc1_rat_counts_equal() {
+  local left=$1 right=$2
+  casbin_rc1_rat_count_canonical "$left" || return 1
+  casbin_rc1_rat_count_canonical "$right" || return 1
+  [[ "$left" == "$right" ]]
 }
 
 casbin_rc1_rat_jar_scan() {
@@ -2200,23 +2304,26 @@ casbin_rc1_rat_jar_scan() {
   else
     binaries=0
   fi
-  sum=$((notes + binaries + archives + standards))
+  if ! sum=$(casbin_rc1_rat_sum "$notes" "$binaries" "$archives" "$standards"); then
+    echo "[apache-rat] counter is not a canonical count" >&2
+    exit 1
+  fi
   echo "[apache-rat] Notes: ${notes}"
   echo "[apache-rat] Binaries: ${binaries}"
   echo "[apache-rat] Archives: ${archives}"
   echo "[apache-rat] Standards: ${standards}"
   echo "[apache-rat] Unapproved: ${unapproved}"
   echo "[apache-rat] jar exit: ${jar_rc}"
-  if [[ "$sum" -eq 0 ]]; then
+  if [[ "$sum" == "0" ]]; then
     echo "[apache-rat] scanned zero files" >&2
     exit 1
   fi
   local header_exit=0 binary_exit=0 path resolved desc base paths path_count unbound_count
-  if [[ "$unapproved" -gt 0 || "$jar_rc" -ne 0 ]]; then
+  if casbin_rc1_rat_header_clear "$unapproved" "$jar_rc"; then
+    echo "[apache-rat] HEADER_EXIT 0"
+  else
     header_exit=1
     echo "[apache-rat] HEADER_EXIT 1"
-  else
-    echo "[apache-rat] HEADER_EXIT 0"
   fi
   paths="${out_dir}/rat-binary-paths.txt"
   casbin_rc1_rat_split_binaries "$report" "$paths" "${paths}.unbound"
@@ -2225,11 +2332,11 @@ casbin_rc1_rat_jar_scan() {
   if [[ "$binaries_ok" -ne 1 ]]; then
     echo "[apache-rat] binary counter is missing or malformed" >&2
     binary_exit=1
-  elif [[ "$path_count" -ne "$binaries" ]]; then
+  elif ! casbin_rc1_rat_counts_equal "$path_count" "$binaries"; then
     echo "[apache-rat] binary count ${binaries} does not match classified paths ${path_count}" >&2
     binary_exit=1
   fi
-  if [[ "$unbound_count" -gt 0 ]]; then
+  if ! casbin_rc1_rat_count_canonical "$unbound_count" || [[ "$unbound_count" != "0" ]]; then
     echo "[apache-rat] unbound binary mark" >&2
     binary_exit=1
   fi
