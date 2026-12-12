@@ -508,6 +508,10 @@ products:
         # PyCasbin and Casbin Rust have a core apache-rat.sh (RAT 0.18 jar).
         # Lua and Elixir have a core apache-rat.sh that runs generic RAT
         # with the pinned Java 17 and Maven 3.9.
+        # Each component has a core apache-key-policy.sh. It requires every
+        # discovery manifest entry to have its archive and signature in the
+        # artifact directory extract will use, then runs generic key policy
+        # on that directory only.
         # Rust and Lua build.sh do not compile. The test step is the compile.
         - name: pycasbin
           env:

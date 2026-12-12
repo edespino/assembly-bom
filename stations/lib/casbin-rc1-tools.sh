@@ -99,6 +99,56 @@ casbin_rc1_verify() {
   fi
 }
 
+# Point generic key policy at the directory discover and extract share.
+# Every manifest entry needs its archive and its .asc in that directory.
+# A signature in any other directory cannot satisfy this step.
+casbin_rc1_bind_discovered_signatures() {
+  local parts dir path name count
+  parts="${PARTS_DIR:-$HOME/bom-parts}"
+  dir="${ARTIFACTS_DIR:-${NAME}-artifacts}"
+  case "$dir" in
+    ""|/*|*..*|*' '*|*$'\n'*|*$'\t'*)
+      echo "[casbin-rc1] ARTIFACTS_DIR is not one relative directory" >&2
+      exit 1
+      ;;
+  esac
+  case "$dir" in
+    *[!A-Za-z0-9._-]*)
+      echo "[casbin-rc1] ARTIFACTS_DIR has unsafe characters" >&2
+      exit 1
+      ;;
+  esac
+  path="${parts}/${dir}"
+  if [[ ! -f "$path/.discovered-src-artifacts" || ! -f "$path/.discovered-bin-artifacts" ]]; then
+    echo "[casbin-rc1] discovery manifests are missing in ${path}" >&2
+    exit 1
+  fi
+  count=0
+  while IFS= read -r name || [[ -n "${name:-}" ]]; do
+    [[ -z "$name" ]] && continue
+    case "$name" in
+      */*|..|*' '*)
+        echo "[casbin-rc1] discovered artifact name is not a file name" >&2
+        exit 1
+        ;;
+    esac
+    if [[ ! -f "$path/$name" ]]; then
+      echo "[casbin-rc1] discovered artifact is missing: ${name}" >&2
+      exit 1
+    fi
+    if [[ ! -f "$path/$name.asc" ]]; then
+      echo "[casbin-rc1] discovered artifact has no signature: ${name}" >&2
+      exit 1
+    fi
+    count=$((count + 1))
+  done < <(cat "$path/.discovered-src-artifacts" "$path/.discovered-bin-artifacts")
+  if [[ "$count" -lt 1 ]]; then
+    echo "[casbin-rc1] discovery manifests list no artifacts" >&2
+    exit 1
+  fi
+  export KEY_POLICY_DIRS="$path"
+}
+
 casbin_rc1_fetch() {
   local url=$1 dest=$2 algo=$3 want=$4
   casbin_rc1_need curl
@@ -118,97 +168,187 @@ casbin_rc1_fetch() {
 
 CASBIN_RC1_ROOT="${HOME}/toolchains"
 
-casbin_rc1_java17() {
-  local archive top
-  casbin_rc1_need tar
-  if [[ -x "${CASBIN_RC1_ROOT}/jdk-17/bin/java" ]]; then
-    JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
-    return 0
+# Quiet check: path is a regular file under prefix, and its bytes match one
+# member of a digest-verified archive. need_exec 1 also requires +x.
+casbin_rc1_pinned_file() {
+  local path=$1 prefix=$2 archive=$3 member=$4 need_exec=${5:-1}
+  local resolved got want
+  [[ -e "$path" && -d "$prefix" && -f "$archive" ]] || return 1
+  prefix=$(cd "$prefix" && pwd -P) || return 1
+  resolved=$(readlink -f "$path") || return 1
+  case "$resolved" in
+    "$prefix"/*) ;;
+    *) return 1 ;;
+  esac
+  [[ -f "$resolved" && -s "$resolved" ]] || return 1
+  if [[ "$need_exec" -eq 1 && ! -x "$resolved" ]]; then
+    return 1
   fi
+  got=$(sha256sum -- "$resolved") || return 1
+  want=$(set -o pipefail; tar -xOf "$archive" "$member" | sha256sum) || return 1
+  got=${got%%[[:space:]]*}
+  want=${want%%[[:space:]]*}
+  [[ "$got" =~ ^[0-9a-f]{64}$ && "$got" == "$want" ]]
+}
+
+casbin_rc1_tar_member() {
+  local archive=$1 pattern=$2 member
+  member=$(set -o pipefail; tar -tzf "$archive" | awk -v p="$pattern" '$0 ~ p { print; exit }') || return 1
+  [[ -n "$member" ]] || return 1
+  printf '%s\n' "$member"
+}
+
+casbin_rc1_java17() {
+  local archive member ver
+  casbin_rc1_need tar
   mkdir -p "${CASBIN_RC1_ROOT}/src"
   archive="${CASBIN_RC1_ROOT}/src/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz"
   casbin_rc1_fetch \
     "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz" \
     "$archive" sha256 \
     "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4"
-  rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp"
-  mkdir -p "${CASBIN_RC1_ROOT}/jdk-17.tmp"
-  tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/jdk-17.tmp"
-  top=$(find "${CASBIN_RC1_ROOT}/jdk-17.tmp" -type f -path '*/bin/java' -print -quit)
-  if [[ -z "$top" ]]; then
+  member=$(casbin_rc1_tar_member "$archive" '(^|/)bin/java$') || {
     echo "[casbin-rc1] Temurin archive has no bin/java" >&2
     exit 1
-  fi
-  top=$(dirname "$(dirname "$top")")
-  rm -rf "${CASBIN_RC1_ROOT}/jdk-17"
-  mv "$top" "${CASBIN_RC1_ROOT}/jdk-17"
-  rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+  }
   JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
-  if [[ ! -x "$JAVA17" ]]; then
-    echo "[casbin-rc1] Temurin java is not executable" >&2
+  if ! casbin_rc1_java17_ready "$archive" "$member"; then
+    local top
+    rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp" "${CASBIN_RC1_ROOT}/jdk-17"
+    mkdir -p "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+    top=$(find "${CASBIN_RC1_ROOT}/jdk-17.tmp" -type f -path '*/bin/java' -print -quit)
+    if [[ -z "$top" ]]; then
+      echo "[casbin-rc1] Temurin archive has no bin/java" >&2
+      exit 1
+    fi
+    top=$(dirname "$(dirname "$top")")
+    mv "$top" "${CASBIN_RC1_ROOT}/jdk-17"
+    rm -rf "${CASBIN_RC1_ROOT}/jdk-17.tmp"
+  fi
+  if ! casbin_rc1_java17_ready "$archive" "$member"; then
+    echo "[casbin-rc1] Temurin java is not the pinned archive" >&2
     exit 1
   fi
+  ver=$("$JAVA17" -version 2>&1) || {
+    echo "[casbin-rc1] Temurin java did not run" >&2
+    exit 1
+  }
+  case "$ver" in
+    *17.0.21.1*) ;;
+    *)
+      echo "[casbin-rc1] Temurin java version is not 17.0.21.1" >&2
+      exit 1
+      ;;
+  esac
+}
+
+casbin_rc1_java17_ready() {
+  local archive=$1 member=$2
+  JAVA17="${CASBIN_RC1_ROOT}/jdk-17/bin/java"
+  casbin_rc1_pinned_file "$JAVA17" "${CASBIN_RC1_ROOT}/jdk-17" "$archive" "$member" 1
 }
 
 casbin_rc1_maven() {
-  local archive
+  local archive member ver
   casbin_rc1_java17
   casbin_rc1_need tar
-  if [[ -x "${CASBIN_RC1_ROOT}/maven/bin/mvn" ]]; then
-    MVN="${CASBIN_RC1_ROOT}/maven/bin/mvn"
-    return 0
-  fi
   mkdir -p "${CASBIN_RC1_ROOT}/src"
   archive="${CASBIN_RC1_ROOT}/src/apache-maven-3.9.16-bin.tar.gz"
   casbin_rc1_fetch \
     "https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz" \
     "$archive" sha512 \
     "831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6"
-  rm -rf "${CASBIN_RC1_ROOT}/maven.tmp" "${CASBIN_RC1_ROOT}/maven"
-  mkdir -p "${CASBIN_RC1_ROOT}/maven.tmp"
-  tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/maven.tmp"
-  if [[ ! -x "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16/bin/mvn" ]]; then
+  member=$(casbin_rc1_tar_member "$archive" '(^|/)bin/mvn$') || {
     echo "[casbin-rc1] Maven archive has no bin/mvn" >&2
     exit 1
-  fi
-  mv "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16" "${CASBIN_RC1_ROOT}/maven"
-  rm -rf "${CASBIN_RC1_ROOT}/maven.tmp"
+  }
   MVN="${CASBIN_RC1_ROOT}/maven/bin/mvn"
+  if ! casbin_rc1_pinned_file "$MVN" "${CASBIN_RC1_ROOT}/maven" "$archive" "$member" 1; then
+    rm -rf "${CASBIN_RC1_ROOT}/maven.tmp" "${CASBIN_RC1_ROOT}/maven"
+    mkdir -p "${CASBIN_RC1_ROOT}/maven.tmp"
+    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/maven.tmp"
+    if [[ ! -x "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16/bin/mvn" ]]; then
+      echo "[casbin-rc1] Maven archive has no bin/mvn" >&2
+      exit 1
+    fi
+    mv "${CASBIN_RC1_ROOT}/maven.tmp/apache-maven-3.9.16" "${CASBIN_RC1_ROOT}/maven"
+    rm -rf "${CASBIN_RC1_ROOT}/maven.tmp"
+  fi
+  if ! casbin_rc1_pinned_file "$MVN" "${CASBIN_RC1_ROOT}/maven" "$archive" "$member" 1; then
+    echo "[casbin-rc1] Maven is not the pinned archive" >&2
+    exit 1
+  fi
+  ver=$("$MVN" -version 2>&1) || {
+    echo "[casbin-rc1] Maven did not run" >&2
+    exit 1
+  }
+  case "$ver" in
+    *"Apache Maven 3.9.16"*) ;;
+    *)
+      echo "[casbin-rc1] Maven version is not 3.9.16" >&2
+      exit 1
+      ;;
+  esac
 }
 
 casbin_rc1_rat_jar() {
-  local archive jar
+  local archive member jar
   casbin_rc1_java17
   casbin_rc1_need tar
-  if [[ -f "${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar" ]]; then
-    RAT_JAR="${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
-    return 0
-  fi
-  mkdir -p "${CASBIN_RC1_ROOT}/src" "${CASBIN_RC1_ROOT}/rat.tmp"
+  mkdir -p "${CASBIN_RC1_ROOT}/src"
   archive="${CASBIN_RC1_ROOT}/src/apache-rat-0.18-bin.tar.gz"
   casbin_rc1_fetch \
     "https://archive.apache.org/dist/creadur/apache-rat-0.18/apache-rat-0.18-bin.tar.gz" \
     "$archive" sha512 \
     "315b16536526838237c42b5e6b613d29adc77e25a6e44a866b2b7f8b162e03d3629d49c9faea86ceb864a36b2c42838b8ce43d6f2db544e961f2259e242748f4"
-  rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
-  mkdir -p "${CASBIN_RC1_ROOT}/rat.tmp"
-  tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/rat.tmp"
-  jar=$(find "${CASBIN_RC1_ROOT}/rat.tmp" -type f -name 'apache-rat-0.18.jar' -print -quit)
-  if [[ -z "$jar" ]]; then
+  member=$(casbin_rc1_tar_member "$archive" '(^|/)apache-rat-0.18.jar$') || {
     echo "[casbin-rc1] RAT archive has no apache-rat-0.18.jar" >&2
     exit 1
-  fi
-  mkdir -p "${CASBIN_RC1_ROOT}/rat"
-  cp "$jar" "${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
-  rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
+  }
   RAT_JAR="${CASBIN_RC1_ROOT}/rat/apache-rat-0.18.jar"
+  if ! casbin_rc1_pinned_file "$RAT_JAR" "${CASBIN_RC1_ROOT}/rat" "$archive" "$member" 0; then
+    rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
+    mkdir -p "${CASBIN_RC1_ROOT}/rat.tmp"
+    tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/rat.tmp"
+    jar=$(find "${CASBIN_RC1_ROOT}/rat.tmp" -type f -name 'apache-rat-0.18.jar' -print -quit)
+    if [[ -z "$jar" ]]; then
+      echo "[casbin-rc1] RAT archive has no apache-rat-0.18.jar" >&2
+      exit 1
+    fi
+    mkdir -p "${CASBIN_RC1_ROOT}/rat"
+    cp "$jar" "$RAT_JAR"
+    rm -rf "${CASBIN_RC1_ROOT}/rat.tmp"
+  fi
+  if ! casbin_rc1_pinned_file "$RAT_JAR" "${CASBIN_RC1_ROOT}/rat" "$archive" "$member" 0; then
+    echo "[casbin-rc1] RAT jar is not the pinned archive" >&2
+    exit 1
+  fi
+}
+
+# Resolve bin/python3 under the install prefix before executing it.
+# A cache hit that points outside the prefix is not Python 3.12 from this install.
+casbin_rc1_python_prefix_ok() {
+  local py prefix resolved
+  py="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
+  [[ -d "${CASBIN_RC1_ROOT}/python-3.12" ]] || return 1
+  prefix=$(cd "${CASBIN_RC1_ROOT}/python-3.12" && pwd -P) || return 1
+  [[ -e "$py" ]] || return 1
+  resolved=$(readlink -f "$py") || return 1
+  case "$resolved" in
+    "$prefix"/*) ;;
+    *) return 1 ;;
+  esac
+  [[ -f "$resolved" && -x "$resolved" ]] || return 1
+  PYTHON=$py
+  "$resolved" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)'
 }
 
 casbin_rc1_python() {
   local archive top prefix resolved
   casbin_rc1_need tar
   PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
-  if [[ -x "$PYTHON" ]] && "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)'; then
+  if casbin_rc1_python_prefix_ok; then
     return 0
   fi
   mkdir -p "${CASBIN_RC1_ROOT}/src"
@@ -246,8 +386,7 @@ casbin_rc1_python() {
   rm -rf "${CASBIN_RC1_ROOT}/python-3.12"
   mv "$prefix" "${CASBIN_RC1_ROOT}/python-3.12"
   rm -rf "${CASBIN_RC1_ROOT}/python-3.12.tmp"
-  PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
-  if [[ ! -x "$PYTHON" ]] || ! "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)'; then
+  if ! casbin_rc1_python_prefix_ok; then
     echo "[casbin-rc1] Python 3.12 is not executable after install" >&2
     exit 1
   fi
@@ -422,7 +561,7 @@ casbin_rc1_elixir() {
 }
 
 casbin_rc1_conformance() {
-  local dest=$1 repo=$2 sha=$3 origin head
+  local dest=$1 repo=$2 sha=$3 origin head status rc
   casbin_rc1_need git
   rm -rf "$dest"
   mkdir -p "$dest"
@@ -440,7 +579,15 @@ casbin_rc1_conformance() {
     echo "[casbin-rc1] conformance HEAD is not ${sha}" >&2
     exit 1
   fi
-  if [[ -n "$(git -C "$dest" status --porcelain)" ]]; then
+  set +e
+  status=$(git -C "$dest" status --porcelain)
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    echo "[casbin-rc1] conformance status failed" >&2
+    exit 1
+  fi
+  if [[ -n "$status" ]]; then
     echo "[casbin-rc1] conformance tree is not clean" >&2
     exit 1
   fi
@@ -546,13 +693,13 @@ casbin_rc1_rat_jar_scan() {
         continue
         ;;
     esac
-    if [[ ! -e "$resolved" ]] || ! command -v file >/dev/null 2>&1; then
-      case "$base" in
-        *.png|*.jpg|*.jpeg|*.gif|*.ico|*.svg|*.webp|*.bmp|*.tif|*.tiff|*.woff|*.woff2|*.ttf|*.eot|*.otf|*.pdf|*.mp3|*.mp4|*.wav|*.ogg|*.webm|*.avif|*.icns|*.gz|*.zip|*.tar|*.tgz|*.bz2|*.xz|*.7z)
-          continue
-          ;;
-      esac
+    if [[ ! -f "$resolved" ]]; then
       echo "[apache-rat] unresolved binary mark: ${path}"
+      binary_exit=1
+      continue
+    fi
+    if ! command -v file >/dev/null 2>&1; then
+      echo "[apache-rat] file(1) is missing: ${path}" >&2
       binary_exit=1
       continue
     fi
@@ -562,6 +709,13 @@ casbin_rc1_rat_jar_scan() {
       continue
     fi
     desc=$(printf '%s' "$desc" | tr '[:upper:]' '[:lower:]')
+    case "$desc" in
+      *cannot\ open*|*no\ such\ file*|*cannot\ read*|'')
+        echo "[apache-rat] file(1) diagnostic: ${path}" >&2
+        binary_exit=1
+        continue
+        ;;
+    esac
     case "$desc" in
       *elf*|*mach-o*|*pe32*|*ms-dos*|*java?class*|*byte-compiled*|*shared?object*|*ar?archive*)
         echo "[apache-rat] compiled: ${path}"
