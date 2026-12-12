@@ -506,7 +506,8 @@ products:
         # Apache Casbin RC1 source archives. No staging repository.
         # One bad archive fails only that component. Header runs before prepare.
         # PyCasbin and Casbin Rust have a core apache-rat.sh (RAT 0.18 jar).
-        # Lua and Elixir do not, so generic apache-rat runs.
+        # Lua and Elixir have a core apache-rat.sh that runs generic RAT
+        # with the pinned Java 17 and Maven 3.9.
         # Rust and Lua build.sh do not compile. The test step is the compile.
         - name: pycasbin
           env:
@@ -523,6 +524,7 @@ products:
           steps:
             - apache-require-source-identity
             - apache-discover-and-verify-release
+            - apache-key-policy
             - apache-extract-discovered
             - apache-category-x-scan
             - apache-rat
@@ -533,7 +535,6 @@ products:
             - apache-review-license-compliance
             - build
             - test
-            - apache-key-policy
 
         - name: casbin-rs
           env:
@@ -550,6 +551,7 @@ products:
           steps:
             - apache-require-source-identity
             - apache-discover-and-verify-release
+            - apache-key-policy
             - apache-extract-discovered
             - apache-category-x-scan
             - apache-rat
@@ -560,7 +562,6 @@ products:
             - apache-review-license-compliance
             - build
             - test
-            - apache-key-policy
 
         - name: lua-casbin
           env:
@@ -575,6 +576,7 @@ products:
           steps:
             - apache-require-source-identity
             - apache-discover-and-verify-release
+            - apache-key-policy
             - apache-extract-discovered
             - apache-category-x-scan
             - apache-rat
@@ -585,7 +587,6 @@ products:
             - apache-review-license-compliance
             - build
             - test
-            - apache-key-policy
 
         - name: casbin-ex
           env:
@@ -600,6 +601,7 @@ products:
           steps:
             - apache-require-source-identity
             - apache-discover-and-verify-release
+            - apache-key-policy
             - apache-extract-discovered
             - apache-category-x-scan
             - apache-rat
@@ -610,7 +612,6 @@ products:
             - apache-review-license-compliance
             - build
             - test
-            - apache-key-policy
 
       # Build tool dependencies
       dependencies:

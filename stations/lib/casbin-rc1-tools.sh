@@ -205,10 +205,10 @@ casbin_rc1_rat_jar() {
 }
 
 casbin_rc1_python() {
-  local archive top
+  local archive top prefix resolved
   casbin_rc1_need tar
-  if [[ -x "${CASBIN_RC1_ROOT}/python-3.12/bin/python3" ]]; then
-    PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
+  PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
+  if [[ -x "$PYTHON" ]] && "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)'; then
     return 0
   fi
   mkdir -p "${CASBIN_RC1_ROOT}/src"
@@ -220,16 +220,37 @@ casbin_rc1_python() {
   rm -rf "${CASBIN_RC1_ROOT}/python-3.12.tmp"
   mkdir -p "${CASBIN_RC1_ROOT}/python-3.12.tmp"
   tar -xzf "$archive" -C "${CASBIN_RC1_ROOT}/python-3.12.tmp"
-  top=$(find "${CASBIN_RC1_ROOT}/python-3.12.tmp" -type f -path '*/bin/python3' -print -quit)
+  # bin/python3 in this archive is a symlink. -type f skips it.
+  top=$(find "${CASBIN_RC1_ROOT}/python-3.12.tmp" \( -type f -o -type l \) -path '*/bin/python3' -print -quit)
   if [[ -z "$top" ]]; then
     echo "[casbin-rc1] Python archive has no bin/python3" >&2
     exit 1
   fi
-  top=$(dirname "$(dirname "$top")")
+  prefix=$(dirname "$(dirname "$top")")
+  prefix=$(cd "$prefix" && pwd -P)
+  resolved=$(readlink -f "$top") || {
+    echo "[casbin-rc1] Python bin/python3 does not resolve" >&2
+    exit 1
+  }
+  case "$resolved" in
+    "$prefix"/*) ;;
+    *)
+      echo "[casbin-rc1] Python bin/python3 resolves outside the install tree" >&2
+      exit 1
+      ;;
+  esac
+  if [[ ! -f "$resolved" || ! -x "$top" ]]; then
+    echo "[casbin-rc1] Python bin/python3 is not an executable file" >&2
+    exit 1
+  fi
   rm -rf "${CASBIN_RC1_ROOT}/python-3.12"
-  mv "$top" "${CASBIN_RC1_ROOT}/python-3.12"
+  mv "$prefix" "${CASBIN_RC1_ROOT}/python-3.12"
   rm -rf "${CASBIN_RC1_ROOT}/python-3.12.tmp"
   PYTHON="${CASBIN_RC1_ROOT}/python-3.12/bin/python3"
+  if [[ ! -x "$PYTHON" ]] || ! "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)'; then
+    echo "[casbin-rc1] Python 3.12 is not executable after install" >&2
+    exit 1
+  fi
 }
 
 casbin_rc1_rust() {
@@ -313,32 +334,67 @@ casbin_rc1_lua() {
   done
 }
 
+# Prints nothing and returns 0 when this OTP's crypto NIF links OpenSSL 3
+# and the ssl application starts. A prebuilt that needs libcrypto.so.1.1 fails.
+casbin_rc1_otp_crypto_ok() {
+  local root=$1 lib
+  lib=$("$root/bin/erl" -noshell -eval 'case crypto:info_lib() of [{_,_,V}|_] -> io:format("~s",[V]); _ -> io:format("missing") end, halt(0).') || return 1
+  case "$lib" in
+    "OpenSSL 3"*) ;;
+    *)
+      echo "[casbin-rc1] OTP crypto is ${lib}, need OpenSSL 3" >&2
+      return 1
+      ;;
+  esac
+  "$root/bin/erl" -noshell -eval 'case application:ensure_all_started(ssl) of {ok,_} -> halt(0); _ -> halt(1) end.' || return 1
+}
+
 casbin_rc1_elixir() {
-  local otp elixir one line
+  local otp elixir line jobs src
   casbin_rc1_need tar unzip
   otp="${CASBIN_RC1_ROOT}/otp-26.2.5.9"
   elixir="${CASBIN_RC1_ROOT}/elixir-1.15.8"
-  if [[ ! -x "${otp}/bin/erl" ]]; then
-    mkdir -p "${CASBIN_RC1_ROOT}/src" "${otp}.tmp"
+  # The hex.pm Ubuntu 20.04 prebuilt has no bin/erl until Install, and its
+  # crypto NIF needs libcrypto.so.1.1. Build the same OTP version from the
+  # upstream source so it links the image OpenSSL.
+  if [[ ! -x "${otp}/bin/erl" ]] || ! casbin_rc1_otp_crypto_ok "$otp"; then
+    if ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1; then
+      casbin_rc1_stop_dnf "missing cc and gcc, needed to build OTP 26.2.5.9"
+    fi
+    if [[ ! -f /usr/include/openssl/ssl.h ]]; then
+      casbin_rc1_stop_dnf "OpenSSL headers are missing, needed to build OTP 26.2.5.9 against the image OpenSSL"
+    fi
+    casbin_rc1_need make perl
+    mkdir -p "${CASBIN_RC1_ROOT}/src"
     casbin_rc1_fetch \
-      "https://builds.hex.pm/builds/otp/ubuntu-20.04/OTP-26.2.5.9.tar.gz" \
-      "${CASBIN_RC1_ROOT}/src/OTP-26.2.5.9.tar.gz" sha256 \
-      "12f4e97a9f9f7b273c8e5b163759663f43f103a2e09538baec5108aee1a629df"
-    rm -rf "${otp}.tmp"
-    mkdir -p "${otp}.tmp"
-    tar -xzf "${CASBIN_RC1_ROOT}/src/OTP-26.2.5.9.tar.gz" -C "${otp}.tmp"
-    if [[ -x "${otp}.tmp/bin/erl" ]]; then
-      rm -rf "$otp"
-      mv "${otp}.tmp" "$otp"
-    else
-      one=$(find "${otp}.tmp" -type f -path '*/bin/erl' -print -quit)
-      if [[ -z "$one" ]]; then
-        echo "[casbin-rc1] OTP archive has no bin/erl" >&2
-        exit 1
-      fi
-      rm -rf "$otp"
-      mv "$(dirname "$(dirname "$one")")" "$otp"
-      rm -rf "${otp}.tmp"
+      "https://github.com/erlang/otp/releases/download/OTP-26.2.5.9/otp_src_26.2.5.9.tar.gz" \
+      "${CASBIN_RC1_ROOT}/src/otp_src_26.2.5.9.tar.gz" sha256 \
+      "fb626d82c6a4fb7a85db8f8f12c8689ad669791d58982f91b05d226785b56175"
+    rm -rf "$otp" "${CASBIN_RC1_ROOT}/src/otp_src_26.2.5.9"
+    tar -xzf "${CASBIN_RC1_ROOT}/src/otp_src_26.2.5.9.tar.gz" -C "${CASBIN_RC1_ROOT}/src"
+    src="${CASBIN_RC1_ROOT}/src/otp_src_26.2.5.9"
+    if [[ ! -x "${src}/configure" ]]; then
+      echo "[casbin-rc1] OTP source archive has no configure" >&2
+      exit 1
+    fi
+    jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+    case "$jobs" in
+      ''|*[!0-9]*) jobs=1 ;;
+    esac
+    (
+      cd "$src"
+      ./configure --prefix="$otp"
+      make -j"$jobs"
+      make install
+    )
+    rm -rf "$src"
+    if [[ ! -x "${otp}/bin/erl" ]]; then
+      echo "[casbin-rc1] OTP 26.2.5.9 did not install bin/erl" >&2
+      exit 1
+    fi
+    if ! casbin_rc1_otp_crypto_ok "$otp"; then
+      echo "[casbin-rc1] OTP crypto or TLS check failed" >&2
+      exit 1
     fi
   fi
   if [[ ! -x "${elixir}/bin/elixir" ]]; then
@@ -366,18 +422,26 @@ casbin_rc1_elixir() {
 }
 
 casbin_rc1_conformance() {
-  local dest=$1 repo=$2 sha=$3
+  local dest=$1 repo=$2 sha=$3 origin head
   casbin_rc1_need git
-  if [[ ! -d "${dest}/.git" ]]; then
-    rm -rf "$dest"
-    mkdir -p "$dest"
-    git -C "$dest" init
-    git -C "$dest" remote add origin "$repo"
+  rm -rf "$dest"
+  mkdir -p "$dest"
+  git -C "$dest" init
+  git -C "$dest" remote add origin "$repo"
+  origin=$(git -C "$dest" remote get-url origin)
+  if [[ "$origin" != "$repo" ]]; then
+    echo "[casbin-rc1] conformance origin is not ${repo}" >&2
+    exit 1
   fi
   git -C "$dest" fetch --depth 1 origin "$sha"
   git -C "$dest" checkout --detach FETCH_HEAD
-  if [[ "$(git -C "$dest" rev-parse HEAD)" != "$sha" ]]; then
+  head=$(git -C "$dest" rev-parse HEAD)
+  if [[ "$head" != "$sha" ]]; then
     echo "[casbin-rc1] conformance HEAD is not ${sha}" >&2
+    exit 1
+  fi
+  if [[ -n "$(git -C "$dest" status --porcelain)" ]]; then
+    echo "[casbin-rc1] conformance tree is not clean" >&2
     exit 1
   fi
 }
@@ -400,9 +464,17 @@ casbin_rc1_rat_jar_scan() {
   echo "[apache-rat] jar: ${RAT_JAR}"
   echo "[apache-rat] tree: ${TREE}"
   echo "[apache-rat] command: java -jar apache-rat-0.18.jar --scan-hidden-directories --exclude-file .rat-excludes --dir ."
+  if [[ ! -d "$TREE" ]]; then
+    echo "[apache-rat] extract directory is missing" >&2
+    exit 1
+  fi
   set +e
   (
-    cd "$TREE"
+    set -e
+    cd "$TREE" || {
+      echo "[apache-rat] cannot enter ${TREE}" >&2
+      exit 1
+    }
     "$JAVA17" -jar "$RAT_JAR" --scan-hidden-directories --exclude-file .rat-excludes --dir .
   ) | tee "$report"
   pipe=("${PIPESTATUS[@]}")
@@ -484,7 +556,11 @@ casbin_rc1_rat_jar_scan() {
       binary_exit=1
       continue
     fi
-    desc=$(file -b -- "$resolved" 2>/dev/null || true)
+    if ! desc=$(file -b -- "$resolved"); then
+      echo "[apache-rat] file(1) failed: ${path}" >&2
+      binary_exit=1
+      continue
+    fi
     desc=$(printf '%s' "$desc" | tr '[:upper:]' '[:lower:]')
     case "$desc" in
       *elf*|*mach-o*|*pe32*|*ms-dos*|*java?class*|*byte-compiled*|*shared?object*|*ar?archive*)
