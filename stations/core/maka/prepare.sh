@@ -75,8 +75,9 @@ esac
 # and the same X11 set under Debian package names, so the documented
 # desktop build can be attempted.
 if command -v dnf >/dev/null 2>&1; then
-  dnf_pkgs=(python3 pkgconf-pkg-config libX11-devel libXi-devel libXtst-devel
-    libXext-devel libXrandr-devel libXfixes-devel libxkbcommon-devel wayland-devel)
+  dnf_pkgs=(python3 pkgconf-pkg-config libatomic libX11-devel libXi-devel
+    libXtst-devel libXext-devel libXrandr-devel libXfixes-devel
+    libxkbcommon-devel wayland-devel)
   missing=()
   for p in "${dnf_pkgs[@]}"; do
     rpm -q "$p" >/dev/null 2>&1 || missing+=("$p")
@@ -129,7 +130,15 @@ if [[ ! -x "${NODE_HOME}/bin/node" ]]; then
   echo "[maka-prepare] Installed after launch: Node ${NODE_VERSION} at ${NODE_HOME}"
 fi
 export PATH="${NODE_HOME}/bin:${PATH}"
-echo "[maka-prepare] node: $(node --version) npm: $(npm --version)"
+if ! node_ver=$(node --version 2>&1); then
+  echo "[maka-prepare] ERROR: node --version failed: ${node_ver}"
+  exit 1
+fi
+if ! npm_ver=$(npm --version 2>&1); then
+  echo "[maka-prepare] ERROR: npm --version failed: ${npm_ver}"
+  exit 1
+fi
+echo "[maka-prepare] node: ${node_ver} npm: ${npm_ver}"
 
 # Rust stable through rustup.
 if [[ ! -x "${HOME}/.cargo/bin/rustup" ]]; then
