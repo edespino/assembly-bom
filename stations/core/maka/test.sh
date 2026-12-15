@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# The archive's documented test: CONTRIBUTING.md line 38 at commit 05a8f90,
-# "`just check` runs formatting, typechecks, tests, and license checks across
-# the workspace." Runs in the tree build left, after `just setup` and
-# `just build --release`. Tools come from prepare.
+# The documented test at commit f08655b0 is `just check`. It runs in the
+# tree build left, after `just setup` and `just build --release`. Tools
+# come from prepare. A failed build does not run this step.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"

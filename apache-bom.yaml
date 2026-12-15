@@ -446,22 +446,22 @@ products:
             - build
             - examples
 
-        # Apache Maka (Incubating) 0.3.0, ATR revision 00002. One source tar,
-        # no binary. The call names commit 05a8f90 and no tag; the ATR vote
-        # page it links names github.com/apache/maka. The call names no
-        # signing key: verify-signatures requires a primary key in KEYS.
-        # No .licenserc.yaml, licenserc.toml or pom.xml: RAT with a generated
-        # pom. build and test follow the archive's README.md and CONTRIBUTING.md
-        # on this host: just setup, just build --release, just check.
+        # Apache Maka (Incubating) 0.4.0, ATR revision 00003. One source tar,
+        # no binary. The call names commit f08655b0 and no tag. The download
+        # directory has the tar, .asc, and .sha512. The call names no signing
+        # key. Header check is the project script in ci.yml, not RAT.
+        # Structure validation requires an rc token in the URL, and this
+        # directory has none, so that step is not listed. build is
+        # just setup, then just build --release. cli-only is the README
+        # fallback and is not on this list.
         - name: maka
           env:
-            RELEASE_VERSION: "0.3.0"
-            RELEASE_CANDIDATE: "rc1"
-            RELEASE_URL: "https://releases.apache.org/download/path/maka/0.3.0"
+            RELEASE_VERSION: "0.4.0"
+            RELEASE_URL: "https://releases.apache.org/download/path/maka/0.4.0"
             KEYS_URL: "https://downloads.apache.org/incubator/maka/KEYS"
             SOURCE_REPO: "https://github.com/apache/maka.git"
-            SOURCE_TAG: "05a8f90f7b4ef5467d8dae87cc686f56edb04856"
-            RELEASE_COMMIT: "05a8f90f7b4ef5467d8dae87cc686f56edb04856"
+            SOURCE_TAG: "f08655b0fa14a3eded73d82ef74e412bfc0702f5"
+            RELEASE_COMMIT: "f08655b0fa14a3eded73d82ef74e412bfc0702f5"
           steps:
             - prepare
             - apache-require-source-identity
@@ -469,9 +469,10 @@ products:
             - verify-signatures
             - review-release-set
             - extract-source
+            - apache-category-x-scan
             - apache-compare-to-tag
             - apache-validate-compliance
-            - apache-rat
+            - headers
             - apache-review-license-compliance
             - build
             - test

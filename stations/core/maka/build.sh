@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Build the signed source archive on this host as the archive's README.md
-# (lines 31 to 48) and CONTRIBUTING.md (lines 28 to 36) at commit 05a8f90
-# describe: `just setup`, then `just build --release` (README line 47), then
-# the CLI version from target/release. The work
-# tree is a fresh extract, so the extract the review steps read is not
-# touched. Tools come from prepare.
+# Build the signed source archive as README.md at commit f08655b0
+# describes: `just setup`, then `just build --release`, then
+# target/release/maka --version. The work tree is a fresh extract, so
+# the extract the review steps read is not touched. A failure here is
+# the result, including the Rocky 9 desktop limit. Tools come from prepare.
 set -euo pipefail
 
 NAME="${NAME:?Missing NAME environment variable}"
