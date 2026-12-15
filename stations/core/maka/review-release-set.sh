@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ATR revision 00002 stages one source tar and no binary.
+# ATR revision 00003 stages one source tar and no binary.
+# The call names revision 00003, not an rc label. Do not require rcN.
 # Do not run apache-validate-release-structure: it requires rcN in the last
 # path component of RELEASE_URL, and the ATR path ends in the version.
 set -euo pipefail
@@ -13,16 +14,9 @@ fi
 PARTS_DIR="${PARTS_DIR:-$HOME/bom-parts}"
 ARTIFACT_PATH="$PARTS_DIR/${NAME}-artifacts"
 RELEASE_VERSION="${RELEASE_VERSION:?Missing RELEASE_VERSION}"
-RELEASE_CANDIDATE="${RELEASE_CANDIDATE:?Missing RELEASE_CANDIDATE}"
 expect_src="apache-maka-${RELEASE_VERSION}-incubating-src.tar.gz"
 
-# The ATR path ends in the version, so the candidate label is not in the
-# URL. Record it here, in the form the call uses.
-if [[ ! "$RELEASE_CANDIDATE" =~ ^rc[0-9]+$ ]]; then
-  echo "[maka-review-release-set] ERROR: RELEASE_CANDIDATE is not rcN: ${RELEASE_CANDIDATE}"
-  exit 1
-fi
-echo "[maka-review-release-set] Candidate: ${RELEASE_VERSION} ${RELEASE_CANDIDATE}"
+echo "[maka-review-release-set] Revision: 00003, no rc label"
 
 # A missing or unreadable manifest is a failure, not an empty list.
 read_manifest() {
