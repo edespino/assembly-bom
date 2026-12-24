@@ -277,6 +277,34 @@ products:
             - review-binary
             - build
 
+        # Apache Seata Go (incubating) 2.2.0 RC3. Sibling of seata.
+        # The Java seata block is a different release and is not edited.
+        # One source archive whose name matches -src. Header checker is
+        # license-eye. The tag has makefile and no Makefile, so generic
+        # build is not listed.
+        - name: seata-go
+          env:
+            SOURCE_REPO: "https://github.com/apache/incubator-seata-go"
+            SOURCE_TAG: "v2.2.0-rc03"
+            RELEASE_COMMIT: "2d874e26ecfc1439b3896e97feb68a7973fdb946"
+            RELEASE_URL: "https://dist.apache.org/repos/dist/dev/incubator/seata/incubator-seata-go/v2.2.0-rc03"
+            KEYS_URL: "https://downloads.apache.org/incubator/seata/KEYS"
+            SIGNING_KEY_ID: "DAFBD716BE4CF1AB"
+            EXPECTED_SIZE: "705398"
+            EXPECTED_SHA512: "6add96ea8d94fda0e80c8eb9c3ca337d07ac9fb0a5e29d1bdc9797d2c08757f8df81f46ea117ff71ba8af8c270e3c8245604761663a429c293a1c478602c014b"
+          steps:
+            - apache-extract-discovered
+            - apache-category-x-scan
+            - apache-compare-to-tag
+            - apache-validate-release-structure
+            - apache-validate-compliance
+            - prepare
+            - license-eye
+            - dependency-license
+            - build
+            - test
+            - apache-key-policy
+
         # Apache XTable 0.5.0-incubating rc2. A new candidate replaces this env block.
         # The staged archive is apache-xtable-0.5.0-incubating.src.tgz.
         # Generic discover treats a .src.tgz name as a binary. Do not list
